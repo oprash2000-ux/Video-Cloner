@@ -26,7 +26,7 @@ from telethon.tl.types import (
     ReplyKeyboardMarkup,
     ReplyKeyboardHide,
     ChatAdminRights,
-    MessageActionChatShared,
+    MessageActionRequestedPeer,
 )
 
 # --- Environment Variables (No Hardcoded Secrets) ---
@@ -469,10 +469,11 @@ async def handle_wizard_input(event):
     step = admin_wizard["step"]
     chosen_id = None
 
-    # Handle native request_chat action
-    if event.message and event.message.action and isinstance(event.message.action, MessageActionChatShared):
-        peer = event.message.action.chats[0] if event.message.action.chats else None
-        if peer is not None:
+    # Handle native request_peer action
+    if event.message and event.message.action and isinstance(event.message.action, MessageActionRequestedPeer):
+        peers = getattr(event.message.action, "peers", [])
+        if peers:
+            peer = peers[0]
             raw_id = getattr(peer, "channel_id", None) or getattr(peer, "chat_id", None)
             if raw_id:
                 chosen_id = int(f"-100{raw_id}") if not str(raw_id).startswith("-100") else int(raw_id)
