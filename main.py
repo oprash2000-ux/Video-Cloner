@@ -17,9 +17,12 @@ from telethon.errors import (
     ChannelPrivateError,
     ChatWriteForbiddenError,
 )
+from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.types import (
     DocumentAttributeVideo,
     DocumentAttributeAnimated,
+    BotCommand,
+    BotCommandScopeDefault,
 )
 
 # --- Environment Variables ---
@@ -298,6 +301,7 @@ def build_dashboard_buttons():
     return [
         [status_btn, Button.inline("➕ Add Route", b"add_route")],
         [Button.inline("📋 Routes", b"list_routes"), Button.inline("⚙️ Settings", b"settings")],
+        [Button.inline("🔄 Refresh", b"refresh")],
     ]
 
 
@@ -409,6 +413,23 @@ async def resolve_channel_info(peer_ref):
     return chat_id, title
 
 
+async def register_bot_commands():
+    try:
+        commands = [
+            BotCommand(command="start", description="Open Cloner Dashboard"),
+            BotCommand(command="syncnames", description="Sync latest channel names"),
+        ]
+        await bot_client(
+            SetBotCommandsRequest(
+                scope=BotCommandScopeDefault(),
+                lang_code="",
+                commands=commands,
+            )
+        )
+    except Exception as e:
+        print(f"Command register error: {e}")
+
+
 # --- Bot Event Handlers ---
 @bot_client.on(events.NewMessage(pattern=r"^/start$"))
 async def handle_start(event):
@@ -422,8 +443,8 @@ async def handle_start(event):
     await update_panel(force_new=True)
 
 
-@bot_client.on(events.NewMessage(pattern=r"^/refresh$"))
-async def handle_refresh_cmd(event):
+@bot_client.on(events.NewMessage(pattern=r"^/syncnames$"))
+async def handle_syncnames_cmd(event):
     if event.sender_id != ADMIN_ID:
         return
     try:
@@ -431,7 +452,6 @@ async def handle_refresh_cmd(event):
     except Exception:
         pass
 
-    # Sync channel titles for all routes from Telegram
     for r in routes_col.find():
         updates = {}
         try:
@@ -462,6 +482,10 @@ async def handle_callbacks(event):
 
     if data == "home":
         await event.answer()
+        await update_panel()
+
+    elif data == "refresh":
+        await event.answer("Refreshed")
         await update_panel()
 
     elif data == "toggle_pause":
@@ -629,7 +653,7 @@ async def handle_callbacks(event):
 async def handle_wizard_input(event):
     if event.sender_id != ADMIN_ID:
         return
-    if event.raw_text in ("/start", "/refresh"):
+    if event.raw_text in ("/start", "/syncnames"):
         return
 
     # Delete any stray admin message to keep chat clean
@@ -975,6 +999,7 @@ async def main():
     await wait_for_previous_instance()
     await user_client.start()
     await bot_client.start(bot_token=BOT_TOKEN)
+    await register_bot_commands()
     print("Both Userbot and Admin Bot started.")
 
     asyncio.create_task(heartbeat_loop())
