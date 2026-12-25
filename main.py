@@ -42,6 +42,13 @@ DAILY_SYNC_INTERVAL_SEC = 86400  # 24 hours
 SKIPPED_TTL_SEC = 86400          # 24 hours auto-delete for skipped_logs
 DOWNLOAD_DIR = "/tmp/tg_media"
 
+PROMO_KEYWORDS = [
+    "http://", "https://", "t.me/", "www.", "@",
+    "join", "vip", "offer", "discount", "buy", "price",
+    "whatsapp", "inbox", "dm", "contact", "order", "pay",
+    "rs.", "lkr", "promo", "channel", "link", "subscribe",
+]
+
 DEFAULT_SETTINGS = {
     "daily_cap": 300,  # 0 means Unlimited (∞)
     "delay_min": 6,
@@ -172,6 +179,24 @@ def is_real_video(message):
     return False
 
 
+def is_real_photo(message):
+    if message.photo:
+        return True
+    if message.document and message.document.mime_type:
+        if message.document.mime_type.startswith("image/"):
+            if message.document.mime_type == "image/gif":
+                return False
+            return True
+    return False
+
+
+def is_promo_caption(message):
+    text = (message.message or "").lower()
+    if not text:
+        return False
+    return any(kw in text for kw in PROMO_KEYWORDS)
+
+
 def get_video_attributes(message):
     duration, w, h = 0, 0, 0
     if message.document and message.document.attributes:
@@ -186,7 +211,9 @@ def get_video_attributes(message):
     ], duration
 
 
-def make_fingerprint(route_id, file_size, duration):
+def make_fingerprint(route_id, file_size, duration, media_type="video"):
+    if media_type == "photo":
+        return f"{route_id}:{file_size}:{duration}:photo"
     return f"{route_id}:{file_size}:{duration}"
 
 
@@ -857,7 +884,7 @@ async def wait_for_previous_instance():
             await asyncio.sleep(wait_s)
 
 
-# --- Single-Worker Finish-First Engine with Smart Album Split & Daily Round-Robin Sync ---
+# --- Single-Worker Finish-First Engine with Smart Album Split & Promo Photo Filter ---
 async def process_video_group(route, group_msgs):
     global last_sync_ts, current_transfer_label
     rid = route["_id"]
@@ -867,29 +894,46 @@ async def process_video_group(route, group_msgs):
 
     valid_msgs = []
     max_msg_id = max(m.id for m in group_msgs)
+    group_has_video = any(is_real_video(m) for m in group_msgs)
 
     for msg in group_msgs:
-        if not is_real_video(msg):
+        is_vid = is_real_video(msg)
+        is_pho = (not is_vid) and is_real_photo(msg)
+
+        if not is_vid and not is_pho:
             continue
+
+        # Smart Promo Photo Filter: skip standalone photos with promo keywords in caption
+        if is_pho and not group_has_video and is_promo_caption(msg):
+            add_skipped(rid, msg.id, "promo_photo")
+            continue
+
         fsize = msg.file.size if msg.file else 0
         if fsize > max_bytes:
             mb = fsize / (1024 * 1024)
             add_skipped(rid, msg.id, f"too_large_{mb:.0f}MB")
             continue
-        _, duration = get_video_attributes(msg)
-        fp = make_fingerprint(rid, fsize, duration)
+
+        media_type = "photo" if is_pho else "video"
+        duration = 0
+        if is_vid:
+            _, duration = get_video_attributes(msg)
+
+        fp = make_fingerprint(rid, fsize, duration, media_type=media_type)
         existing = hashes_col.find_one({"_id": fp})
         if existing:
             add_skipped(rid, msg.id, "duplicate", matched_msg_id=existing.get("msg_id"))
             continue
-        valid_msgs.append((msg, fp))
+
+        valid_msgs.append((msg, fp, media_type))
 
     if not valid_msgs:
         routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": max_msg_id}})
         return 0
 
-    raw_msgs = [m for m, _ in valid_msgs]
-    fp_map = {m.id: fp for m, fp in valid_msgs}
+    raw_msgs = [m for m, _, _ in valid_msgs]
+    fp_map = {m.id: fp for m, fp, _ in valid_msgs}
+    type_map = {m.id: mt for m, _, mt in valid_msgs}
     chunks = split_messages_by_size(raw_msgs, max_bytes)
 
     total_sent = 0
@@ -897,65 +941,81 @@ async def process_video_group(route, group_msgs):
         if is_paused:
             break
 
-        video_paths = []
+        media_paths = []
         thumb_paths = []
         try:
             if len(chunk) == 1:
                 m = chunk[0]
-                attrs, _ = get_video_attributes(m)
+                mtype = type_map[m.id]
+                ext = "jpg" if mtype == "photo" else "mp4"
                 current_transfer_label = f"Downloading #{m.id}..."
-                vpath = await asyncio.wait_for(
-                    m.download_media(file=os.path.join(DOWNLOAD_DIR, f"video_{m.id}.mp4")),
+                mpath = await asyncio.wait_for(
+                    m.download_media(file=os.path.join(DOWNLOAD_DIR, f"{mtype}_{m.id}.{ext}")),
                     timeout=TRANSFER_TIMEOUT_SEC,
                 )
-                if not vpath:
+                if not mpath:
                     add_skipped(rid, m.id, "download_failed")
                     continue
-                video_paths.append(vpath)
+                media_paths.append(mpath)
 
-                tpath = None
-                try:
-                    tpath = await asyncio.wait_for(
-                        m.download_media(file=os.path.join(DOWNLOAD_DIR, f"thumb_{m.id}.jpg"), thumb=-1),
-                        timeout=60,
-                    )
-                    if tpath:
-                        thumb_paths.append(tpath)
-                except Exception:
+                if mtype == "video":
+                    attrs, _ = get_video_attributes(m)
                     tpath = None
+                    try:
+                        tpath = await asyncio.wait_for(
+                            m.download_media(file=os.path.join(DOWNLOAD_DIR, f"thumb_{m.id}.jpg"), thumb=-1),
+                            timeout=60,
+                        )
+                        if tpath:
+                            thumb_paths.append(tpath)
+                    except Exception:
+                        tpath = None
 
-                current_transfer_label = f"Uploading #{m.id}..."
-                await asyncio.wait_for(
-                    user_client.send_file(
-                        tgt_id,
-                        vpath,
-                        caption="",
-                        thumb=tpath if tpath else None,
-                        attributes=attrs,
-                        supports_streaming=True,
-                    ),
-                    timeout=TRANSFER_TIMEOUT_SEC,
-                )
+                    current_transfer_label = f"Uploading #{m.id}..."
+                    await asyncio.wait_for(
+                        user_client.send_file(
+                            tgt_id,
+                            mpath,
+                            caption="",
+                            thumb=tpath if tpath else None,
+                            attributes=attrs,
+                            supports_streaming=True,
+                        ),
+                        timeout=TRANSFER_TIMEOUT_SEC,
+                    )
+                else:
+                    current_transfer_label = f"Uploading #{m.id}..."
+                    await asyncio.wait_for(
+                        user_client.send_file(
+                            tgt_id,
+                            mpath,
+                            caption="",
+                        ),
+                        timeout=TRANSFER_TIMEOUT_SEC,
+                    )
+
                 hashes_col.insert_one({"_id": fp_map[m.id], "route_id": rid, "msg_id": m.id})
                 total_sent += 1
             else:
-                current_transfer_label = f"Downloading album ({len(chunk)} vids)..."
+                current_transfer_label = f"Downloading album ({len(chunk)} items)..."
                 files_to_send = []
                 sent_fps = []
                 for m in chunk:
-                    vpath = await asyncio.wait_for(
-                        m.download_media(file=os.path.join(DOWNLOAD_DIR, f"video_{m.id}.mp4")),
+                    mtype = type_map[m.id]
+                    ext = "jpg" if mtype == "photo" else "mp4"
+                    mpath = await asyncio.wait_for(
+                        m.download_media(file=os.path.join(DOWNLOAD_DIR, f"{mtype}_{m.id}.{ext}")),
                         timeout=TRANSFER_TIMEOUT_SEC,
                     )
-                    if vpath:
-                        video_paths.append(vpath)
-                        files_to_send.append(vpath)
+                    if mpath:
+                        media_paths.append(mpath)
+                        files_to_send.append(mpath)
                         sent_fps.append((m.id, fp_map[m.id]))
                     else:
                         add_skipped(rid, m.id, "download_failed")
 
                 if files_to_send:
-                    current_transfer_label = f"Uploading album ({len(files_to_send)} vids)..."
+                    current_transfer_label = f"Uploading album ({len(files_to_send)} items)..."
                     await asyncio.wait_for(
                         user_client.send_file(
                             tgt_id,
@@ -970,7 +1030,7 @@ async def process_video_group(route, group_msgs):
                     total_sent += len(files_to_send)
 
         finally:
-            for p in video_paths + thumb_paths:
+            for p in media_paths + thumb_paths:
                 safe_remove(p)
 
     routes_col.update_one(
