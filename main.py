@@ -20,12 +20,12 @@ from telethon.errors import (
 from telethon.tl.types import (
     DocumentAttributeVideo,
     DocumentAttributeAnimated,
-    KeyboardButtonRequestChat,
+    KeyboardButtonRequestPeer,
+    RequestPeerTypeBroadcast,
     KeyboardButtonRow,
     ReplyKeyboardMarkup,
     ReplyKeyboardHide,
     ChatAdminRights,
-    UpdateNewMessage,
     MessageActionChatShared,
 )
 
@@ -287,11 +287,13 @@ async def send_alert(text):
 
 def make_channel_picker_keyboard(button_id, admin_only=False):
     rights = ChatAdminRights(post_messages=True) if admin_only else None
-    req_btn = KeyboardButtonRequestChat(
-        button_id=button_id,
+    req_btn = KeyboardButtonRequestPeer(
         text="📂 Open Channel List",
-        chat_is_channel=True,
-        user_administrator_rights=rights,
+        button_id=button_id,
+        peer_type=RequestPeerTypeBroadcast(
+            user_admin_rights=rights,
+        ),
+        max_quantity=1,
     )
     return ReplyKeyboardMarkup(
         rows=[KeyboardButtonRow(buttons=[req_btn])],
