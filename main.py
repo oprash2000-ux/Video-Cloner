@@ -1,7 +1,7 @@
 import os
 import re
 import time
-import shutil 
+import shutil
 import asyncio
 import random
 import threading
@@ -20,16 +20,9 @@ from telethon.errors import (
 from telethon.tl.types import (
     DocumentAttributeVideo,
     DocumentAttributeAnimated,
-    KeyboardButtonRequestPeer,
-    RequestPeerTypeBroadcast,
-    KeyboardButtonRow,
-    ReplyKeyboardMarkup,
-    ReplyKeyboardHide,
-    ChatAdminRights,
-    MessageActionRequestedPeer,
 )
 
-# --- Environment Variables (No Hardcoded Secrets) ---
+# --- Environment Variables ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
@@ -37,17 +30,22 @@ SESSION_STRING = os.environ.get("SESSION_STRING", "")
 MONGO_URI = os.environ.get("MONGO_URI", "")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 
-# --- Render Free Tier Safe Limits ---
-MAX_FILE_SIZE_BYTES = 450 * 1024 * 1024  # 450 MB
-TRANSFER_TIMEOUT_SEC = 600               # 10 min timeout per transfer
-BATCH_SIZE = 50                          # Pause after 50 videos
-BATCH_COOLDOWN_SEC = 300                 # 5 min cooldown
-DAILY_CAP = 300                          # Max videos per UTC day
-HEARTBEAT_INTERVAL = 15                  # Seconds
-HEARTBEAT_STALE_SEC = 40                 # Overlap guard threshold
+# --- Fixed Safety Defaults ---
+TRANSFER_TIMEOUT_SEC = 600
+HEARTBEAT_INTERVAL = 15
+HEARTBEAT_STALE_SEC = 40
 DOWNLOAD_DIR = "/tmp/tg_media"
 
-# --- MongoDB Setup (4 Separate Collections) ---
+DEFAULT_SETTINGS = {
+    "daily_cap": 300,
+    "delay_min": 6,
+    "delay_max": 14,
+    "batch_size": 50,
+    "batch_cooldown_min": 5,
+    "max_size_mb": 450,
+}
+
+# --- MongoDB Setup & Indexes ---
 mongo_client = MongoClient(MONGO_URI)
 db = mongo_client["tg_cloner_db"]
 routes_col = db["routes"]
@@ -55,11 +53,15 @@ hashes_col = db["uploaded_hashes"]
 skipped_col = db["skipped_logs"]
 state_col = db["system_state"]
 
+# Performance Indexes
+routes_col.create_index([("status", 1), ("order", 1), ("created_at", 1)])
+skipped_col.create_index([("route_id", 1), ("ts", -1)])
+
 INSTANCE_ID = f"{os.getpid()}_{random.randint(1000, 9999)}"
 
-# --- Runtime UI State (in-memory for wizard) ---
+# --- Runtime State ---
 admin_wizard = {}
-# Keys: step ("source" | "target"), source_id, source_title, panel_msg_id
+# step: "source" | "target" | "set_start_id"
 panel_msg_id = None
 is_paused = False
 last_sync_ts = None
@@ -81,21 +83,36 @@ def get_system_state():
             "panel_msg_id": None,
             "heartbeat_ts": 0,
             "instance_id": None,
+            "settings": DEFAULT_SETTINGS.copy(),
         }
         state_col.insert_one(doc)
+    elif "settings" not in doc:
+        doc["settings"] = DEFAULT_SETTINGS.copy()
+        state_col.update_one({"_id": "global"}, {"$set": {"settings": doc["settings"]}})
     return doc
 
 
-def inc_daily_count():
+def get_settings():
+    st = get_system_state()
+    s = DEFAULT_SETTINGS.copy()
+    s.update(st.get("settings", {}))
+    return s
+
+
+def update_setting(key, value):
+    state_col.update_one({"_id": "global"}, {"$set": {f"settings.{key}": value}})
+
+
+def inc_daily_count(amount=1):
     today = get_today_str()
     st = get_system_state()
     if st.get("daily_date") != today:
         state_col.update_one(
             {"_id": "global"},
-            {"$set": {"daily_date": today, "daily_count": 1}},
+            {"$set": {"daily_date": today, "daily_count": amount}},
         )
     else:
-        state_col.update_one({"_id": "global"}, {"$inc": {"daily_count": 1}})
+        state_col.update_one({"_id": "global"}, {"$inc": {"daily_count": amount}})
 
 
 def get_daily_count():
@@ -143,9 +160,7 @@ def is_real_video(message):
 
 
 def get_video_attributes(message):
-    duration = 0
-    w = 0
-    h = 0
+    duration, w, h = 0, 0, 0
     if message.document and message.document.attributes:
         for attr in message.document.attributes:
             if isinstance(attr, DocumentAttributeVideo):
@@ -154,9 +169,7 @@ def get_video_attributes(message):
                 h = attr.h
                 break
     return [
-        DocumentAttributeVideo(
-            duration=duration, w=w, h=h, supports_streaming=True
-        )
+        DocumentAttributeVideo(duration=duration, w=w, h=h, supports_streaming=True)
     ], duration
 
 
@@ -178,8 +191,13 @@ def add_skipped(route_id, msg_id, reason):
 
 def parse_chat_input(text):
     text = text.strip()
-    if re.fullmatch(r"-100\d+", text) or re.fullmatch(r"-?\d+", text):
+    if re.fullmatch(r"-100\d+", text):
         return int(text)
+    if re.fullmatch(r"-\d+", text):
+        raw = text.lstrip("-")
+        return int(f"-100{raw}")
+    if re.fullmatch(r"\d+", text):
+        return int(f"-100{text}")
     m = re.search(r"t\.me/c/(\d+)", text)
     if m:
         return int(f"-100{m.group(1)}")
@@ -187,6 +205,29 @@ def parse_chat_input(text):
     if m:
         return m.group(1)
     return text
+
+
+def get_next_order():
+    last = routes_col.find_one(sort=[("order", -1)])
+    return (last.get("order", 0) + 1) if last else 1
+
+
+def split_messages_by_size(messages, max_bytes):
+    chunks = []
+    current = []
+    current_size = 0
+    for msg in messages:
+        fsize = msg.file.size if msg.file else 0
+        if current and (current_size + fsize > max_bytes):
+            chunks.append(current)
+            current = [msg]
+            current_size = fsize
+        else:
+            current.append(msg)
+            current_size += fsize
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 # --- Flask Keep-Alive Server ---
@@ -211,15 +252,16 @@ user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, lo
 bot_client = TelegramClient("bot_session", API_ID, API_HASH, loop=loop)
 
 
-# --- Dashboard UI Builders ---
+# --- Clean UI Builders (No Backticks, No Underscores) ---
 def build_dashboard_text():
     active = routes_col.find_one({"status": "active"})
     waiting_count = routes_col.count_documents({"status": "pending"})
     daily = get_daily_count()
+    s = get_settings()
     status_label = "🟡 Paused" if is_paused else ("🟢 Running" if active else "⚪ Idle")
 
     if active:
-        route_str = f"`{active['source_title']}` -> `{active['target_title']}`"
+        route_str = f"{active['source_title']} ➔ {active['target_title']}"
         prog = f"{active.get('total_uploaded', 0)} uploaded | {active.get('skipped_count', 0)} skipped"
         last_id = active.get("last_message_id", 0)
     else:
@@ -228,15 +270,15 @@ def build_dashboard_text():
         last_id = 0
 
     return (
-        "**CLONER DASHBOARD**\n\n"
-        f"• **Status:** {status_label}\n"
-        f"• **Active Route:** {route_str}\n"
-        f"• **Progress:** {prog}\n"
-        f"• **Today:** {daily} / {DAILY_CAP}\n"
-        f"• **Last Msg ID:** {last_id}\n"
-        f"• **Queue:** {waiting_count} routes waiting\n"
-        f"• **Last Sync:** {format_ago(last_sync_ts)}\n"
-        f"• **State:** {current_transfer_label}"
+        "🎬 **CLONER DASHBOARD**\n\n"
+        f"• Status: {status_label}\n"
+        f"• Route: {route_str}\n"
+        f"• Progress: {prog}\n"
+        f"• Today: {daily} / {s['daily_cap']}\n"
+        f"• Last Msg ID: {last_id}\n"
+        f"• Queue: {waiting_count} waiting\n"
+        f"• Last Sync: {format_ago(last_sync_ts)}\n"
+        f"• State: {current_transfer_label}"
     )
 
 
@@ -248,8 +290,44 @@ def build_dashboard_buttons():
     )
     return [
         [toggle_btn, Button.inline("➕ Add Route", b"add_route")],
-        [Button.inline("📋 Routes", b"list_routes"), Button.inline("⏭ Skipped", b"list_skipped")],
+        [Button.inline("📋 Routes", b"list_routes"), Button.inline("⚙️ Settings", b"settings")],
         [Button.inline("🔄 Refresh", b"refresh")],
+    ]
+
+
+def build_settings_text():
+    s = get_settings()
+    return (
+        "⚙️ **SETTINGS**\n\n"
+        f"• Daily Cap: {s['daily_cap']} videos\n"
+        f"• Upload Delay: {s['delay_min']}-{s['delay_max']}s\n"
+        f"• Batch Cooldown: {s['batch_size']} vids / {s['batch_cooldown_min']} min\n"
+        f"• Max Size Limit: {s['max_size_mb']} MB"
+    )
+
+
+def build_settings_buttons():
+    return [
+        [
+            Button.inline("Cap 150", b"set:cap:150"),
+            Button.inline("Cap 300", b"set:cap:300"),
+            Button.inline("Cap 500", b"set:cap:500"),
+        ],
+        [
+            Button.inline("Fast (3-7s)", b"set:delay:3-7"),
+            Button.inline("Normal (6-14s)", b"set:delay:6-14"),
+            Button.inline("Safe (10-20s)", b"set:delay:10-20"),
+        ],
+        [
+            Button.inline("Batch 30/3m", b"set:batch:30-3"),
+            Button.inline("Batch 50/5m", b"set:batch:50-5"),
+        ],
+        [
+            Button.inline("Max 250MB", b"set:size:250"),
+            Button.inline("Max 350MB", b"set:size:350"),
+            Button.inline("Max 450MB", b"set:size:450"),
+        ],
+        [Button.inline("⬅ Back", b"refresh")],
     ]
 
 
@@ -287,23 +365,6 @@ async def send_alert(text):
         print(f"Alert error: {e}")
 
 
-def make_channel_picker_keyboard(button_id, admin_only=False):
-    rights = ChatAdminRights(post_messages=True) if admin_only else None
-    req_btn = KeyboardButtonRequestPeer(
-        text="📂 Open Channel List",
-        button_id=button_id,
-        peer_type=RequestPeerTypeBroadcast(
-            user_admin_rights=rights,
-        ),
-        max_quantity=1,
-    )
-    return ReplyKeyboardMarkup(
-        rows=[KeyboardButtonRow(buttons=[req_btn])],
-        resize=True,
-        single_use=True,
-    )
-
-
 async def resolve_channel_info(peer_ref):
     entity = await user_client.get_entity(peer_ref)
     chat_id = entity.id
@@ -313,15 +374,16 @@ async def resolve_channel_info(peer_ref):
     return chat_id, title
 
 
-# --- Bot Event Handlers (Admin-Only Lock) ---
+# --- Bot Event Handlers ---
 @bot_client.on(events.NewMessage(pattern=r"^/start$"))
 async def handle_start(event):
     if event.sender_id != ADMIN_ID:
         return
     admin_wizard.clear()
-    await bot_client.send_message(
-        ADMIN_ID, "Panel ready.", buttons=ReplyKeyboardHide()
-    )
+    try:
+        await event.delete()
+    except Exception:
+        pass
     await update_panel(force_new=True)
 
 
@@ -343,57 +405,62 @@ async def handle_callbacks(event):
         await event.answer("Paused" if is_paused else "Resumed")
         await update_panel()
 
+    elif data == "settings":
+        await event.answer()
+        await update_panel(text=build_settings_text(), buttons=build_settings_buttons())
+
+    elif data.startswith("set:"):
+        _, key, val = data.split(":", 2)
+        if key == "cap":
+            update_setting("daily_cap", int(val))
+        elif key == "delay":
+            mn, mx = val.split("-")
+            update_setting("delay_min", int(mn))
+            update_setting("delay_max", int(mx))
+        elif key == "batch":
+            bs, cd = val.split("-")
+            update_setting("batch_size", int(bs))
+            update_setting("batch_cooldown_min", int(cd))
+        elif key == "size":
+            update_setting("max_size_mb", int(val))
+        await event.answer("Updated")
+        await update_panel(text=build_settings_text(), buttons=build_settings_buttons())
+
     elif data == "add_route":
         admin_wizard.clear()
         admin_wizard["step"] = "source"
         await event.answer()
         await update_panel(
             text=(
-                "**ADD ROUTE (1/2)**\n\n"
-                "Pick your **Source Channel** below.\n"
-                "_(Or paste the channel ID / post link if not listed.)_"
+                "➕ **ADD ROUTE (1/2)**\n\n"
+                "Send the Source Channel ID or post link.\n"
+                "Example: -1001234567890"
             ),
             buttons=[[Button.inline("✖ Cancel", b"cancel_wizard")]],
         )
-        temp_msg = await bot_client.send_message(
-            ADMIN_ID,
-            "Tap below to select Source Channel:",
-            buttons=make_channel_picker_keyboard(button_id=101, admin_only=False),
-        )
-        admin_wizard["kb_msg_id"] = temp_msg.id
 
     elif data == "cancel_wizard":
-        kb_id = admin_wizard.get("kb_msg_id")
-        if kb_id:
-            try:
-                await bot_client.delete_messages(ADMIN_ID, kb_id)
-            except Exception:
-                pass
         admin_wizard.clear()
-        await bot_client.send_message(
-            ADMIN_ID, "Cancelled.", buttons=ReplyKeyboardHide()
-        )
         await event.answer("Cancelled")
         await update_panel()
 
     elif data == "list_routes":
-        routes = list(routes_col.find().sort("created_at", 1))
+        routes = list(routes_col.find().sort([("order", 1), ("created_at", 1)]))
         if not routes:
             await event.answer()
             await update_panel(
-                text="**ROUTES QUEUE**\n\nNo routes added yet.",
+                text="📋 **ROUTES QUEUE**\n\nNo routes added yet.",
                 buttons=[[Button.inline("⬅ Back", b"refresh")]],
             )
             return
 
-        lines = ["**ROUTES QUEUE**\n"]
+        lines = ["📋 **ROUTES QUEUE**\n"]
         btns = []
         for idx, r in enumerate(routes, 1):
             st = r.get("status", "pending")
             ico = {"active": "🟢", "pending": "⏳", "paused": "🟡", "completed": "✅"}.get(st, "⚪")
             lines.append(
-                f"{idx}. {ico} `{r['source_title']}` -> `{r['target_title']}` "
-                f"({r.get('total_uploaded', 0)} done)"
+                f"{idx}. {ico} {r['source_title']} ➔ {r['target_title']} ({r.get('total_uploaded', 0)} done)"
             )
             btns.append([Button.inline(f"{idx}. {r['source_title'][:22]}", f"route:{r['_id']}".encode())])
         btns.append([Button.inline("⬅ Back", b"refresh")])
@@ -408,20 +475,28 @@ async def handle_callbacks(event):
             return
         st = r.get("status")
         txt = (
-            f"**ROUTE DETAILS**\n\n"
-            f"• **Source:** `{r['source_title']}`\n"
-            f"• **Target:** `{r['target_title']}`\n"
-            f"• **Status:** {st}\n"
-            f"• **Uploaded:** {r.get('total_uploaded', 0)}\n"
-            f"• **Skipped:** {r.get('skipped_count', 0)}\n"
-            f"• **Last ID:** {r.get('last_message_id', 0)}"
+            "📌 **ROUTE DETAILS**\n\n"
+            f"• Source: {r['source_title']}\n"
+            f"• Target: {r['target_title']}\n"
+            f"• Status: {st}\n"
+            f"• Uploaded: {r.get('total_uploaded', 0)}\n"
+            f"• Skipped: {r.get('skipped_count', 0)}\n"
+            f"• Last ID: {r.get('last_message_id', 0)}"
         )
         btns = []
+        row1 = []
         if st in ("active", "pending"):
-            btns.append([Button.inline("⏸ Pause Route", f"rpause:{rid}".encode())])
+            row1.append(Button.inline("⏸ Pause", f"rpause:{rid}".encode()))
         elif st == "paused":
-            btns.append([Button.inline("▶ Resume Route", f"rresume:{rid}".encode())])
-        btns.append([Button.inline("🗑 Delete Route", f"rdel:{rid}".encode())])
+            row1.append(Button.inline("▶ Resume", f"rresume:{rid}".encode()))
+        row1.append(Button.inline("✏️ Set Start ID", f"rstart:{rid}".encode()))
+        btns.append(row1)
+
+        row2 = []
+        if st == "pending":
+            row2.append(Button.inline("⬆ Move Up", f"rup:{rid}".encode()))
+        row2.append(Button.inline("🗑 Delete", f"rdel:{rid}".encode()))
+        btns.append(row2)
         btns.append([Button.inline("⬅ Back", b"list_routes")])
         await event.answer()
         await update_panel(text=txt, buttons=btns)
@@ -440,23 +515,39 @@ async def handle_callbacks(event):
         await event.answer(f"Set to {new_status}")
         await update_panel()
 
+    elif data.startswith("rstart:"):
+        rid = data.split(":", 1)[1]
+        admin_wizard.clear()
+        admin_wizard["step"] = "set_start_id"
+        admin_wizard["route_id"] = rid
+        await event.answer()
+        await update_panel(
+            text=(
+                "✏️ **SET START MESSAGE ID**\n\n"
+                "Send the message ID to start cloning from.\n"
+                "Example: 500 (starts after msg 500)"
+            ),
+            buttons=[[Button.inline("✖ Cancel", b"cancel_wizard")]],
+        )
+
+    elif data.startswith("rup:"):
+        rid = data.split(":", 1)[1]
+        r = routes_col.find_one({"_id": rid})
+        if r:
+            first_pending = routes_col.find_one({"status": "pending"}, sort=[("order", 1), ("created_at", 1)])
+            if first_pending and first_pending["_id"] != rid:
+                new_order = first_pending.get("order", 1) - 1
+                routes_col.update_one({"_id": rid}, {"$set": {"order": new_order}})
+                await event.answer("Moved to top")
+            else:
+                await event.answer("Already at top")
+        await update_panel()
+
     elif data.startswith("rdel:"):
         rid = data.split(":", 1)[1]
         routes_col.delete_one({"_id": rid})
         await event.answer("Route deleted")
         await update_panel()
-
-    elif data == "list_skipped":
-        logs = list(skipped_col.find().sort("ts", -1).limit(5))
-        if not logs:
-            txt = "**SKIPPED VIDEOS**\n\nNone yet."
-        else:
-            lines = ["**SKIPPED VIDEOS (Last 5)**\n"]
-            for l in logs:
-                lines.append(f"• `#{l['message_id']}` — {l['reason']}")
-            txt = "\n".join(lines)
-        await event.answer()
-        await update_panel(text=txt, buttons=[[Button.inline("⬅ Back", b"refresh")]])
 
 
 @bot_client.on(events.NewMessage)
@@ -465,46 +556,40 @@ async def handle_wizard_input(event):
         return
     if event.raw_text == "/start":
         return
-    if "step" not in admin_wizard:
-        return
 
-    step = admin_wizard["step"]
-    chosen_id = None
-
-    # Handle native request_peer action
-    if event.message and event.message.action and isinstance(event.message.action, MessageActionRequestedPeer):
-        peers = getattr(event.message.action, "peers", [])
-        if peers:
-            peer = peers[0]
-            raw_id = getattr(peer, "channel_id", None) or getattr(peer, "chat_id", None)
-            if raw_id:
-                chosen_id = int(f"-100{raw_id}") if not str(raw_id).startswith("-100") else int(raw_id)
-
-    # Fallback: manual ID / link input
-    if chosen_id is None and event.raw_text:
-        chosen_id = parse_chat_input(event.raw_text)
-
-    # Delete user/service message & previous helper keyboard prompt
+    # Delete any stray admin message to keep chat clean
     try:
         await event.delete()
     except Exception:
         pass
-    kb_id = admin_wizard.get("kb_msg_id")
-    if kb_id:
-        try:
-            await bot_client.delete_messages(ADMIN_ID, kb_id)
-        except Exception:
-            pass
 
-    if chosen_id is None:
+    if "step" not in admin_wizard:
         return
 
+    step = admin_wizard["step"]
+    text = (event.raw_text or "").strip()
+
+    if step == "set_start_id":
+        if not text.isdigit():
+            await update_panel(
+                text="⚠️ Invalid ID. Send a number only (Example: 500).",
+                buttons=[[Button.inline("✖ Cancel", b"cancel_wizard")]],
+            )
+            return
+        rid = admin_wizard["route_id"]
+        routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": int(text)}})
+        admin_wizard.clear()
+        await update_panel()
+        return
+
+    chosen_id = parse_chat_input(text)
     try:
         chat_id, title = await resolve_channel_info(chosen_id)
     except Exception as e:
-        await send_alert(f"⚠️ Cannot access channel: {e}")
-        admin_wizard.clear()
-        await update_panel()
+        await update_panel(
+            text=f"⚠️ Cannot access channel.\n{str(e)[:80]}\n\nSend a valid Channel ID or link:",
+            buttons=[[Button.inline("✖ Cancel", b"cancel_wizard")]],
+        )
         return
 
     if step == "source":
@@ -513,27 +598,19 @@ async def handle_wizard_input(event):
         admin_wizard["step"] = "target"
         await update_panel(
             text=(
-                "**ADD ROUTE (2/2)**\n\n"
-                f"Source: `{title}`\n"
-                "Now pick your **Destination Channel** (Admin required)."
+                "➕ **ADD ROUTE (2/2)**\n\n"
+                f"Source: {title}\n\n"
+                "Now send the Destination Channel ID or post link."
             ),
             buttons=[[Button.inline("✖ Cancel", b"cancel_wizard")]],
         )
-        temp_msg = await bot_client.send_message(
-            ADMIN_ID,
-            "Tap below to select Destination Channel:",
-            buttons=make_channel_picker_keyboard(button_id=102, admin_only=True),
-        )
-        admin_wizard["kb_msg_id"] = temp_msg.id
 
     elif step == "target":
         src_id = admin_wizard["source_id"]
         src_title = admin_wizard["source_title"]
         rid = f"{src_id}_to_{chat_id}"
 
-        if routes_col.find_one({"_id": rid}):
-            await send_alert(f"⚠️ Route already exists: {src_title} -> {title}")
-        else:
+        if not routes_col.find_one({"_id": rid}):
             has_active = routes_col.find_one({"status": "active"})
             routes_col.insert_one(
                 {
@@ -546,17 +623,11 @@ async def handle_wizard_input(event):
                     "last_message_id": 0,
                     "total_uploaded": 0,
                     "skipped_count": 0,
+                    "order": get_next_order(),
                     "created_at": time.time(),
                 }
             )
         admin_wizard.clear()
-        done_msg = await bot_client.send_message(
-            ADMIN_ID, "Route saved.", buttons=ReplyKeyboardHide()
-        )
-        try:
-            await done_msg.delete()
-        except Exception:
-            pass
         await update_panel()
 
 
@@ -579,13 +650,140 @@ async def wait_for_previous_instance():
         age = time.time() - last_hb
         if age < HEARTBEAT_STALE_SEC:
             wait_s = int(HEARTBEAT_STALE_SEC - age) + 5
-            print(f"Previous instance active. Waiting {wait_s}s to avoid session overlap...")
+            print(f"Previous instance active. Waiting {wait_s}s...")
             await asyncio.sleep(wait_s)
 
 
-# --- Single-Worker Finish-First Engine ---
+# --- Single-Worker Finish-First Engine with Smart Album Split ---
+async def process_video_group(route, group_msgs):
+    global last_sync_ts, current_transfer_label
+    rid = route["_id"]
+    tgt_id = route["target_id"]
+    s = get_settings()
+    max_bytes = s["max_size_mb"] * 1024 * 1024
+
+    # Filter real videos, check size & duplicates
+    valid_msgs = []
+    max_msg_id = max(m.id for m in group_msgs)
+
+    for msg in group_msgs:
+        if not is_real_video(msg):
+            continue
+        fsize = msg.file.size if msg.file else 0
+        if fsize > max_bytes:
+            mb = fsize / (1024 * 1024)
+            add_skipped(rid, msg.id, f"too_large_{mb:.0f}MB")
+            continue
+        _, duration = get_video_attributes(msg)
+        fp = make_fingerprint(rid, fsize, duration)
+        if hashes_col.find_one({"_id": fp}):
+            add_skipped(rid, msg.id, "duplicate")
+            continue
+        valid_msgs.append((msg, fp))
+
+    if not valid_msgs:
+        routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": max_msg_id}})
+        return 0
+
+    # Split into safe chunks <= max_bytes (album splitting if oversized)
+    raw_msgs = [m for m, _ in valid_msgs]
+    fp_map = {m.id: fp for m, fp in valid_msgs}
+    chunks = split_messages_by_size(raw_msgs, max_bytes)
+
+    total_sent = 0
+    for chunk in chunks:
+        if is_paused:
+            break
+
+        video_paths = []
+        thumb_paths = []
+        try:
+            if len(chunk) == 1:
+                m = chunk[0]
+                attrs, _ = get_video_attributes(m)
+                current_transfer_label = f"Downloading #{m.id}"
+                vpath = await asyncio.wait_for(
+                    m.download_media(file=os.path.join(DOWNLOAD_DIR, f"video_{m.id}.mp4")),
+                    timeout=TRANSFER_TIMEOUT_SEC,
+                )
+                if not vpath:
+                    add_skipped(rid, m.id, "download_failed")
+                    continue
+                video_paths.append(vpath)
+
+                tpath = None
+                try:
+                    tpath = await asyncio.wait_for(
+                        m.download_media(file=os.path.join(DOWNLOAD_DIR, f"thumb_{m.id}.jpg"), thumb=-1),
+                        timeout=60,
+                    )
+                    if tpath:
+                        thumb_paths.append(tpath)
+                except Exception:
+                    tpath = None
+
+                current_transfer_label = f"Uploading #{m.id}"
+                await asyncio.wait_for(
+                    user_client.send_file(
+                        tgt_id,
+                        vpath,
+                        caption="",
+                        thumb=tpath if tpath else None,
+                        attributes=attrs,
+                        supports_streaming=True,
+                    ),
+                    timeout=TRANSFER_TIMEOUT_SEC,
+                )
+                hashes_col.insert_one({"_id": fp_map[m.id], "route_id": rid, "msg_id": m.id})
+                total_sent += 1
+            else:
+                # Download album chunk & send together as a group
+                current_transfer_label = f"Downloading album ({len(chunk)} vids)"
+                files_to_send = []
+                sent_fps = []
+                for m in chunk:
+                    vpath = await asyncio.wait_for(
+                        m.download_media(file=os.path.join(DOWNLOAD_DIR, f"video_{m.id}.mp4")),
+                        timeout=TRANSFER_TIMEOUT_SEC,
+                    )
+                    if vpath:
+                        video_paths.append(vpath)
+                        files_to_send.append(vpath)
+                        sent_fps.append((m.id, fp_map[m.id]))
+                    else:
+                        add_skipped(rid, m.id, "download_failed")
+
+                if files_to_send:
+                    current_transfer_label = f"Uploading album ({len(files_to_send)} vids)"
+                    await asyncio.wait_for(
+                        user_client.send_file(
+                            tgt_id,
+                            files_to_send,
+                            caption="",
+                            supports_streaming=True,
+                        ),
+                        timeout=TRANSFER_TIMEOUT_SEC,
+                    )
+                    for mid, fp in sent_fps:
+                        hashes_col.insert_one({"_id": fp, "route_id": rid, "msg_id": mid})
+                    total_sent += len(files_to_send)
+
+        finally:
+            for p in video_paths + thumb_paths:
+                safe_remove(p)
+
+    routes_col.update_one(
+        {"_id": rid},
+        {"$set": {"last_message_id": max_msg_id}, "$inc": {"total_uploaded": total_sent}},
+    )
+    if total_sent > 0:
+        inc_daily_count(total_sent)
+        last_sync_ts = time.time()
+    return total_sent
+
+
 async def cloner_worker():
-    global last_sync_ts, current_transfer_label, is_paused
+    global current_transfer_label, is_paused
     is_paused = get_system_state().get("is_paused", False)
 
     uploaded_in_batch = 0
@@ -598,164 +796,92 @@ async def cloner_worker():
                 await asyncio.sleep(5)
                 continue
 
-            # Pick active route or promote next pending route (Finish-First)
             route = routes_col.find_one({"status": "active"})
             if not route:
-                next_route = routes_col.find_one({"status": "pending"}, sort=[("created_at", 1)])
+                next_route = routes_col.find_one({"status": "pending"}, sort=[("order", 1), ("created_at", 1)])
                 if next_route:
                     routes_col.update_one({"_id": next_route["_id"]}, {"$set": {"status": "active"}})
                     route = routes_col.find_one({"_id": next_route["_id"]})
                 else:
-                    current_transfer_label = "Idle (no active route)"
+                    current_transfer_label = "Idle"
                     await asyncio.sleep(10)
                     continue
 
             rid = route["_id"]
             src_id = route["source_id"]
-            tgt_id = route["target_id"]
             last_id = route.get("last_message_id", 0)
 
-            found_any = False
-            async for message in user_client.iter_messages(src_id, min_id=last_id, reverse=True):
-                if is_paused:
-                    break
-                # Check if route was paused/deleted externally
-                live_route = routes_col.find_one({"_id": rid})
-                if not live_route or live_route.get("status") != "active":
-                    break
+            s = get_settings()
+            if get_daily_count() >= s["daily_cap"]:
+                current_transfer_label = "Daily cap reached"
+                await send_alert(f"⏸ Daily limit reached ({s['daily_cap']}/{s['daily_cap']}). Resumes tomorrow UTC.")
+                today = get_today_str()
+                while get_today_str() == today and not is_paused:
+                    await asyncio.sleep(600)
+                continue
 
-                found_any = True
-
-                # Only real videos
-                if not is_real_video(message):
-                    routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": message.id}})
-                    continue
-
-                # Daily cap check
-                if get_daily_count() >= DAILY_CAP:
-                    current_transfer_label = "Daily cap reached"
-                    await send_alert(f"⏸ Daily limit reached ({DAILY_CAP}/{DAILY_CAP}). Resumes tomorrow UTC.")
-                    today = get_today_str()
-                    while get_today_str() == today and not is_paused:
-                        await asyncio.sleep(600)
-                    continue
-
-                # File size check
-                file_size = message.file.size if message.file else 0
-                if file_size > MAX_FILE_SIZE_BYTES:
-                    mb = file_size / (1024 * 1024)
-                    add_skipped(rid, message.id, f"too_large_{mb:.0f}MB")
-                    routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": message.id}})
-                    continue
-
-                # Metadata & duplicate check
-                attrs, duration = get_video_attributes(message)
-                fp = make_fingerprint(rid, file_size, duration)
-                if hashes_col.find_one({"_id": fp}):
-                    add_skipped(rid, message.id, "duplicate")
-                    routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": message.id}})
-                    continue
-
-                video_path = None
-                thumb_path = None
-                try:
-                    current_transfer_label = f"Downloading #{message.id}"
-                    clean_video_name = os.path.join(DOWNLOAD_DIR, f"video_{message.id}.mp4")
-
-                    video_path = await asyncio.wait_for(
-                        message.download_media(file=clean_video_name),
-                        timeout=TRANSFER_TIMEOUT_SEC,
-                    )
-                    if not video_path:
-                        add_skipped(rid, message.id, "download_failed")
-                        routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": message.id}})
-                        continue
-
-                    # Optional thumbnail
-                    try:
-                        thumb_target = os.path.join(DOWNLOAD_DIR, f"thumb_{message.id}.jpg")
-                        thumb_path = await asyncio.wait_for(
-                            message.download_media(file=thumb_target, thumb=-1),
-                            timeout=60,
-                        )
-                    except Exception:
-                        thumb_path = None
-
-                    current_transfer_label = f"Uploading #{message.id}"
-                    await asyncio.wait_for(
-                        user_client.send_file(
-                            tgt_id,
-                            video_path,
-                            caption="",
-                            thumb=thumb_path if thumb_path else None,
-                            attributes=attrs,
-                            supports_streaming=True,
-                        ),
-                        timeout=TRANSFER_TIMEOUT_SEC,
-                    )
-
-                    # Save progress & fingerprint immediately
-                    hashes_col.insert_one({"_id": fp, "route_id": rid, "msg_id": message.id})
-                    routes_col.update_one(
-                        {"_id": rid},
-                        {"$set": {"last_message_id": message.id}, "$inc": {"total_uploaded": 1}},
-                    )
-                    inc_daily_count()
-                    last_sync_ts = time.time()
-                    uploaded_in_batch += 1
-                    flood_hits = 0
-                    current_transfer_label = "Waiting"
-
-                    await asyncio.sleep(random.randint(6, 14))
-
-                    if uploaded_in_batch >= BATCH_SIZE:
-                        current_transfer_label = "Batch cooldown"
-                        uploaded_in_batch = 0
-                        await asyncio.sleep(BATCH_COOLDOWN_SEC)
-
-                except asyncio.TimeoutError:
-                    add_skipped(rid, message.id, "timeout")
-                    routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": message.id}})
-
-                except FloodWaitError as e:
-                    flood_hits += 1
-                    wait_sec = (e.seconds + 10) * min(flood_hits, 3)
-                    current_transfer_label = f"FloodWait {wait_sec}s"
-                    if wait_sec >= 600:
-                        await send_alert(f"⚠️ FloodWait alert: sleeping {wait_sec // 60} min. Last ID: {last_id}")
-                    await asyncio.sleep(wait_sec)
-
-                except (ChannelPrivateError, ChatWriteForbiddenError) as crit_err:
-                    routes_col.update_one({"_id": rid}, {"$set": {"status": "paused"}})
+            # Fetch next message batch safely to preserve grouped albums
+            msgs = await user_client.get_messages(src_id, limit=20, min_id=last_id, reverse=True)
+            if not msgs:
+                live_after = routes_col.find_one({"_id": rid})
+                if live_after and live_after.get("status") == "active" and not is_paused:
+                    routes_col.update_one({"_id": rid}, {"$set": {"status": "completed"}})
                     await send_alert(
-                        f"🚨 Alert: {type(crit_err).__name__}. Route paused. Last ID: {last_id}."
+                        f"✅ Done: {live_after['source_title']} ➔ {live_after['target_title']} | "
+                        f"Uploaded: {live_after.get('total_uploaded', 0)} | "
+                        f"Skipped: {live_after.get('skipped_count', 0)}"
                     )
-                    break
+                await asyncio.sleep(5)
+                continue
 
-                except (MessageIdInvalidError, FileReferenceExpiredError) as ref_err:
-                    add_skipped(rid, message.id, type(ref_err).__name__)
-                    routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": message.id}})
+            # Group first message (or full album if grouped_id exists)
+            first = msgs[0]
+            if first.grouped_id:
+                group = [m for m in msgs if m.grouped_id == first.grouped_id]
+            else:
+                group = [first]
 
-                except Exception as err:
-                    add_skipped(rid, message.id, str(err))
-                    routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": message.id}})
-                    await asyncio.sleep(5)
+            try:
+                sent = await process_video_group(route, group)
+                uploaded_in_batch += sent
+                flood_hits = 0
+                current_transfer_label = "Waiting"
 
-                finally:
-                    safe_remove(video_path)
-                    safe_remove(thumb_path)
+                s = get_settings()
+                if sent > 0:
+                    await asyncio.sleep(random.randint(s["delay_min"], s["delay_max"]))
+                if uploaded_in_batch >= s["batch_size"]:
+                    current_transfer_label = "Batch cooldown"
+                    uploaded_in_batch = 0
+                    await asyncio.sleep(s["batch_cooldown_min"] * 60)
 
-            # Check if route finished naturally
-            live_after = routes_col.find_one({"_id": rid})
-            if live_after and live_after.get("status") == "active" and not is_paused and not found_any:
-                routes_col.update_one({"_id": rid}, {"$set": {"status": "completed"}})
-                await send_alert(
-                    f"✅ Done: {live_after['source_title']} -> {live_after['target_title']} | "
-                    f"Uploaded: {live_after.get('total_uploaded', 0)} | "
-                    f"Skipped: {live_after.get('skipped_count', 0)}"
-                )
+            except asyncio.TimeoutError:
+                max_id = max(m.id for m in group)
+                add_skipped(rid, max_id, "timeout")
+                routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": max_id}})
 
-            await asyncio.sleep(5)
+            except FloodWaitError as e:
+                flood_hits += 1
+                wait_sec = (e.seconds + 10) * min(flood_hits, 3)
+                current_transfer_label = f"FloodWait {wait_sec}s"
+                if wait_sec >= 600:
+                    await send_alert(f"⚠️ FloodWait: sleeping {wait_sec // 60} min. Last ID: {last_id}")
+                await asyncio.sleep(wait_sec)
+
+            except (ChannelPrivateError, ChatWriteForbiddenError) as crit_err:
+                routes_col.update_one({"_id": rid}, {"$set": {"status": "paused"}})
+                await send_alert(f"🚨 Alert: {type(crit_err).__name__}. Route paused. Last ID: {last_id}.")
+
+            except (MessageIdInvalidError, FileReferenceExpiredError) as ref_err:
+                max_id = max(m.id for m in group)
+                add_skipped(rid, max_id, type(ref_err).__name__)
+                routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": max_id}})
+
+            except Exception as err:
+                max_id = max(m.id for m in group)
+                add_skipped(rid, max_id, str(err))
+                routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": max_id}})
+                await asyncio.sleep(5)
 
         except Exception as outer_err:
             print(f"Worker error: {outer_err}")
