@@ -63,6 +63,7 @@ state_col = db["system_state"]
 routes_col.create_index([("status", 1), ("order", 1), ("created_at", 1)])
 routes_col.create_index([("status", 1), ("last_sync_check_ts", 1)])
 skipped_col.create_index([("route_id", 1), ("ts", -1)])
+skipped_col.create_index([("ts", -1)])
 
 # 24h TTL Index (Auto-clean skipped_logs older than 24h using UTC date field)
 skipped_col.create_index("expire_at", expireAfterSeconds=SKIPPED_TTL_SEC)
@@ -189,17 +190,27 @@ def make_fingerprint(route_id, file_size, duration):
     return f"{route_id}:{file_size}:{duration}"
 
 
-def add_skipped(route_id, msg_id, reason):
-    skipped_col.insert_one(
-        {
-            "route_id": str(route_id),
-            "message_id": msg_id,
-            "reason": str(reason)[:100],
-            "ts": time.time(),
-            "expire_at": datetime.now(timezone.utc),  # Used by MongoDB 24h TTL index
-        }
-    )
+def add_skipped(route_id, msg_id, reason, matched_msg_id=None):
+    doc = {
+        "route_id": str(route_id),
+        "message_id": msg_id,
+        "reason": str(reason)[:100],
+        "ts": time.time(),
+        "expire_at": datetime.now(timezone.utc),  # Used by MongoDB 24h TTL index
+    }
+    if matched_msg_id is not None:
+        doc["matched_msg_id"] = matched_msg_id
+    skipped_col.insert_one(doc)
     routes_col.update_one({"_id": route_id}, {"$inc": {"skipped_count": 1}})
+
+
+def make_msg_link(chat_id, msg_id):
+    cid = str(chat_id)
+    if cid.startswith("-100"):
+        cid = cid[4:]
+    elif cid.startswith("-"):
+        cid = cid[1:]
+    return f"https://t.me/c/{cid}/{msg_id}"
 
 
 def parse_chat_input(text):
@@ -441,6 +452,7 @@ async def register_bot_commands():
     try:
         commands = [
             BotCommand(command="start", description="Open Cloner Dashboard"),
+            BotCommand(command="skipped", description="View skipped & duplicate links"),
             BotCommand(command="syncnames", description="Sync latest channel names"),
         ]
         await bot_client(
@@ -465,6 +477,51 @@ async def handle_start(event):
     except Exception:
         pass
     await update_panel(force_new=True)
+
+
+@bot_client.on(events.NewMessage(pattern=r"^/skipped$"))
+async def handle_skipped_cmd(event):
+    if event.sender_id != ADMIN_ID:
+        return
+    try:
+        await event.delete()
+    except Exception:
+        pass
+
+    logs = list(skipped_col.find().sort("ts", -1).limit(15))
+    if not logs:
+        await update_panel(
+            text="📋 **SKIPPED LOGS**\n\nNo skipped videos in the last 24h.",
+            buttons=[[Button.inline("⬅ Back", b"home")]],
+        )
+        return
+
+    lines = ["📋 **SKIPPED LOGS (Last 15)**\n"]
+    for idx, log in enumerate(logs, 1):
+        route_id = log.get("route_id", "")
+        src_id = route_id.split("_to_")[0] if "_to_" in route_id else None
+        msg_id = log.get("message_id")
+        reason = log.get("reason", "unknown")
+        matched_id = log.get("matched_msg_id")
+
+        if src_id and msg_id:
+            skip_link = f"[Skipped #{msg_id}]({make_msg_link(src_id, msg_id)})"
+            if reason == "duplicate" and matched_id:
+                orig_link = f"[Uploaded #{matched_id}]({make_msg_link(src_id, matched_id)})"
+                lines.append(f"{idx}. 🔁 {skip_link} ↔ {orig_link} — `duplicate`")
+            elif reason == "duplicate":
+                lines.append(f"{idx}. 🔁 {skip_link} — `duplicate`")
+            else:
+                lines.append(f"{idx}. ⚠️ {skip_link} — `{reason}`")
+        else:
+            lines.append(f"{idx}. ⚠️ #{msg_id} — `{reason}`")
+
+    await update_panel(
+        text="\n".join(lines),
+        buttons=[
+            [Button.inline("🔄 Refresh", b"cmd_skipped"), Button.inline("⬅ Back", b"home")]
+        ],
+    )
 
 
 @bot_client.on(events.NewMessage(pattern=r"^/syncnames$"))
@@ -511,6 +568,42 @@ async def handle_callbacks(event):
     elif data == "refresh":
         await event.answer("Refreshed")
         await update_panel()
+
+    elif data == "cmd_skipped":
+        await event.answer("Refreshed")
+        logs = list(skipped_col.find().sort("ts", -1).limit(15))
+        if not logs:
+            await update_panel(
+                text="📋 **SKIPPED LOGS**\n\nNo skipped videos in the last 24h.",
+                buttons=[[Button.inline("⬅ Back", b"home")]],
+            )
+            return
+        lines = ["📋 **SKIPPED LOGS (Last 15)**\n"]
+        for idx, log in enumerate(logs, 1):
+            route_id = log.get("route_id", "")
+            src_id = route_id.split("_to_")[0] if "_to_" in route_id else None
+            msg_id = log.get("message_id")
+            reason = log.get("reason", "unknown")
+            matched_id = log.get("matched_msg_id")
+
+            if src_id and msg_id:
+                skip_link = f"[Skipped #{msg_id}]({make_msg_link(src_id, msg_id)})"
+                if reason == "duplicate" and matched_id:
+                    orig_link = f"[Uploaded #{matched_id}]({make_msg_link(src_id, matched_id)})"
+                    lines.append(f"{idx}. 🔁 {skip_link} ↔ {orig_link} — `duplicate`")
+                elif reason == "duplicate":
+                    lines.append(f"{idx}. 🔁 {skip_link} — `duplicate`")
+                else:
+                    lines.append(f"{idx}. ⚠️ {skip_link} — `{reason}`")
+            else:
+                lines.append(f"{idx}. ⚠️ #{msg_id} — `{reason}`")
+
+        await update_panel(
+            text="\n".join(lines),
+            buttons=[
+                [Button.inline("🔄 Refresh", b"cmd_skipped"), Button.inline("⬅ Back", b"home")]
+            ],
+        )
 
     elif data == "toggle_pause":
         is_paused = not is_paused
@@ -690,7 +783,7 @@ async def handle_callbacks(event):
 async def handle_wizard_input(event):
     if event.sender_id != ADMIN_ID:
         return
-    if event.raw_text in ("/start", "/syncnames"):
+    if event.raw_text in ("/start", "/skipped", "/syncnames"):
         return
 
     # Delete any stray admin message to keep chat clean
@@ -812,8 +905,9 @@ async def process_video_group(route, group_msgs):
             continue
         _, duration = get_video_attributes(msg)
         fp = make_fingerprint(rid, fsize, duration)
-        if hashes_col.find_one({"_id": fp}):
-            add_skipped(rid, msg.id, "duplicate")
+        existing = hashes_col.find_one({"_id": fp})
+        if existing:
+            add_skipped(rid, msg.id, "duplicate", matched_msg_id=existing.get("msg_id"))
             continue
         valid_msgs.append((msg, fp))
 
