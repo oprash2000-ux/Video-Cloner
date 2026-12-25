@@ -39,10 +39,11 @@ TRANSFER_TIMEOUT_SEC = 600
 HEARTBEAT_INTERVAL = 15
 HEARTBEAT_STALE_SEC = 40
 DAILY_SYNC_INTERVAL_SEC = 86400  # 24 hours
+SKIPPED_TTL_SEC = 86400          # 24 hours auto-delete for skipped_logs
 DOWNLOAD_DIR = "/tmp/tg_media"
 
 DEFAULT_SETTINGS = {
-    "daily_cap": 300,
+    "daily_cap": 300,  # 0 means Unlimited (∞)
     "delay_min": 6,
     "delay_max": 14,
     "batch_size": 50,
@@ -62,6 +63,9 @@ state_col = db["system_state"]
 routes_col.create_index([("status", 1), ("order", 1), ("created_at", 1)])
 routes_col.create_index([("status", 1), ("last_sync_check_ts", 1)])
 skipped_col.create_index([("route_id", 1), ("ts", -1)])
+
+# 24h TTL Index (Auto-clean skipped_logs older than 24h using UTC date field)
+skipped_col.create_index("expire_at", expireAfterSeconds=SKIPPED_TTL_SEC)
 
 INSTANCE_ID = f"{os.getpid()}_{random.randint(1000, 9999)}"
 
@@ -192,6 +196,7 @@ def add_skipped(route_id, msg_id, reason):
             "message_id": msg_id,
             "reason": str(reason)[:100],
             "ts": time.time(),
+            "expire_at": datetime.now(timezone.utc),  # Used by MongoDB 24h TTL index
         }
     )
     routes_col.update_one({"_id": route_id}, {"$inc": {"skipped_count": 1}})
@@ -278,11 +283,14 @@ def build_dashboard_text():
         else "No active route"
     )
 
+    cap = s["daily_cap"]
+    today_str = f"{daily} (∞)" if cap == 0 else f"{daily} / {cap}"
+
     lines = [
         "**CLONER DASHBOARD**\n",
         route_str,
         "",
-        f"📅 Today: **{daily} / {s['daily_cap']}** | ✅ Uploaded: **{total_uploaded}**",
+        f"📅 Today: **{today_str}** | ✅ Uploaded: **{total_uploaded}**",
         f"❌ Skipped: **{skipped_count}** | 🕒 Sync: **{format_ago(ts)}**",
         "",
         f"⚡ {current_transfer_label}",
@@ -313,9 +321,10 @@ def build_dashboard_buttons():
 # --- Settings Main Menu & Sub-Menus ---
 def build_settings_menu():
     s = get_settings()
+    cap_label = "Unlimited (∞)" if s["daily_cap"] == 0 else f"{s['daily_cap']} videos"
     text = (
         "⚙️ **SETTINGS**\n\n"
-        f"• Daily Cap: {s['daily_cap']} videos\n"
+        f"• Daily Cap: {cap_label}\n"
         f"• Upload Delay: {s['delay_min']}-{s['delay_max']}s\n"
         f"• Batch Cooldown: {s['batch_size']} vids / {s['batch_cooldown_min']} min\n"
         f"• Max Size Limit: {s['max_size_mb']} MB\n\n"
@@ -333,13 +342,21 @@ def build_settings_submenu(category):
     s = get_settings()
     if category == "cap":
         cur = s["daily_cap"]
-        text = f"📅 **DAILY CAP**\n\nCurrent: **{cur} videos**"
+        cur_str = "Unlimited (∞)" if cur == 0 else f"{cur} videos"
+        text = (
+            f"📅 **DAILY CAP**\n\nCurrent: **{cur_str}**\n"
+            "_Selecting Unlimited auto-sets Safe delay (10-20s) & Batch 30/3m._"
+        )
         btns = [
             [
                 Button.inline("✅ 150" if cur == 150 else "150", b"setval:cap:150"),
                 Button.inline("✅ 300" if cur == 300 else "300", b"setval:cap:300"),
-                Button.inline("✅ 500" if cur == 500 else "500", b"setval:cap:500"),
             ],
+            [
+                Button.inline("✅ 500" if cur == 500 else "500", b"setval:cap:500"),
+                Button.inline("✅ 1000" if cur == 1000 else "1000", b"setval:cap:1000"),
+            ],
+            [Button.inline("✅ ♾ Unlimited" if cur == 0 else "♾ Unlimited", b"setval:cap:0")],
             [Button.inline("⬅ Back", b"settings")],
         ]
     elif category == "delay":
@@ -515,18 +532,31 @@ async def handle_callbacks(event):
     elif data.startswith("setval:"):
         _, key, val = data.split(":", 2)
         if key == "cap":
-            update_setting("daily_cap", int(val))
+            cap_val = int(val)
+            update_setting("daily_cap", cap_val)
+            # Auto-Preset Safe Mode when Unlimited (0) is selected
+            if cap_val == 0:
+                update_setting("delay_min", 10)
+                update_setting("delay_max", 20)
+                update_setting("batch_size", 30)
+                update_setting("batch_cooldown_min", 3)
+                await event.answer("Unlimited + Safe Preset saved")
+            else:
+                await event.answer("Saved")
         elif key == "delay":
             mn, mx = val.split("-")
             update_setting("delay_min", int(mn))
             update_setting("delay_max", int(mx))
+            await event.answer("Saved")
         elif key == "batch":
             bs, cd = val.split("-")
             update_setting("batch_size", int(bs))
             update_setting("batch_cooldown_min", int(cd))
+            await event.answer("Saved")
         elif key == "size":
             update_setting("max_size_mb", int(val))
-        await event.answer("Saved")
+            await event.answer("Saved")
+
         text, btns = build_settings_submenu(key)
         await update_panel(text=text, buttons=btns)
 
@@ -966,13 +996,14 @@ async def cloner_worker():
             last_id = route.get("last_message_id", 0)
 
             s = get_settings()
-            if get_daily_count() >= s["daily_cap"]:
+            # Check Daily Cap only if not Unlimited (daily_cap > 0)
+            if s["daily_cap"] > 0 and get_daily_count() >= s["daily_cap"]:
                 current_transfer_label = "Daily cap reached"
                 await send_alert(
                     f"⏸ Daily limit reached ({s['daily_cap']}/{s['daily_cap']}). Resumes tomorrow UTC."
                 )
                 today = get_today_str()
-                while get_today_str() == today and not is_paused:
+                while get_today_str() == today and not is_paused and get_settings()["daily_cap"] > 0:
                     await asyncio.sleep(600)
                 continue
 
