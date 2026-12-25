@@ -213,6 +213,35 @@ def make_msg_link(chat_id, msg_id):
     return f"https://t.me/c/{cid}/{msg_id}"
 
 
+def build_skipped_text():
+    logs = list(skipped_col.find().sort("ts", -1).limit(15))
+    if not logs:
+        return "📋 **SKIPPED (Last 15)**\n\nNo skipped videos in the last 24h."
+
+    lines = ["📋 **SKIPPED (Last 15)**\n"]
+    for idx, log in enumerate(logs, 1):
+        route_id = log.get("route_id", "")
+        src_id = route_id.split("_to_")[0] if "_to_" in route_id else None
+        msg_id = log.get("message_id")
+        reason = log.get("reason", "unknown")
+        matched_id = log.get("matched_msg_id")
+
+        ico = "🔁" if reason == "duplicate" else "⚠️"
+        lines.append(f"**{idx}.** {ico} `{reason}`")
+
+        if src_id and msg_id:
+            skip_link = f"[#{msg_id}]({make_msg_link(src_id, msg_id)})"
+            if reason == "duplicate" and matched_id:
+                orig_link = f"[#{matched_id}]({make_msg_link(src_id, matched_id)})"
+                lines.append(f"└ {skip_link} ↔ {orig_link}\n")
+            else:
+                lines.append(f"└ {skip_link}\n")
+        else:
+            lines.append(f"└ #{msg_id}\n")
+
+    return "\n".join(lines).strip()
+
+
 def parse_chat_input(text):
     text = text.strip()
     if re.fullmatch(r"-100\d+", text):
@@ -488,36 +517,8 @@ async def handle_skipped_cmd(event):
     except Exception:
         pass
 
-    logs = list(skipped_col.find().sort("ts", -1).limit(15))
-    if not logs:
-        await update_panel(
-            text="📋 **SKIPPED LOGS**\n\nNo skipped videos in the last 24h.",
-            buttons=[[Button.inline("⬅ Back", b"home")]],
-        )
-        return
-
-    lines = ["📋 **SKIPPED LOGS (Last 15)**\n"]
-    for idx, log in enumerate(logs, 1):
-        route_id = log.get("route_id", "")
-        src_id = route_id.split("_to_")[0] if "_to_" in route_id else None
-        msg_id = log.get("message_id")
-        reason = log.get("reason", "unknown")
-        matched_id = log.get("matched_msg_id")
-
-        if src_id and msg_id:
-            skip_link = f"[Skipped #{msg_id}]({make_msg_link(src_id, msg_id)})"
-            if reason == "duplicate" and matched_id:
-                orig_link = f"[Uploaded #{matched_id}]({make_msg_link(src_id, matched_id)})"
-                lines.append(f"{idx}. 🔁 {skip_link} ↔ {orig_link} — `duplicate`")
-            elif reason == "duplicate":
-                lines.append(f"{idx}. 🔁 {skip_link} — `duplicate`")
-            else:
-                lines.append(f"{idx}. ⚠️ {skip_link} — `{reason}`")
-        else:
-            lines.append(f"{idx}. ⚠️ #{msg_id} — `{reason}`")
-
     await update_panel(
-        text="\n".join(lines),
+        text=build_skipped_text(),
         buttons=[
             [Button.inline("🔄 Refresh", b"cmd_skipped"), Button.inline("⬅ Back", b"home")]
         ],
@@ -571,35 +572,8 @@ async def handle_callbacks(event):
 
     elif data == "cmd_skipped":
         await event.answer("Refreshed")
-        logs = list(skipped_col.find().sort("ts", -1).limit(15))
-        if not logs:
-            await update_panel(
-                text="📋 **SKIPPED LOGS**\n\nNo skipped videos in the last 24h.",
-                buttons=[[Button.inline("⬅ Back", b"home")]],
-            )
-            return
-        lines = ["📋 **SKIPPED LOGS (Last 15)**\n"]
-        for idx, log in enumerate(logs, 1):
-            route_id = log.get("route_id", "")
-            src_id = route_id.split("_to_")[0] if "_to_" in route_id else None
-            msg_id = log.get("message_id")
-            reason = log.get("reason", "unknown")
-            matched_id = log.get("matched_msg_id")
-
-            if src_id and msg_id:
-                skip_link = f"[Skipped #{msg_id}]({make_msg_link(src_id, msg_id)})"
-                if reason == "duplicate" and matched_id:
-                    orig_link = f"[Uploaded #{matched_id}]({make_msg_link(src_id, matched_id)})"
-                    lines.append(f"{idx}. 🔁 {skip_link} ↔ {orig_link} — `duplicate`")
-                elif reason == "duplicate":
-                    lines.append(f"{idx}. 🔁 {skip_link} — `duplicate`")
-                else:
-                    lines.append(f"{idx}. ⚠️ {skip_link} — `{reason}`")
-            else:
-                lines.append(f"{idx}. ⚠️ #{msg_id} — `{reason}`")
-
         await update_panel(
-            text="\n".join(lines),
+            text=build_skipped_text(),
             buttons=[
                 [Button.inline("🔄 Refresh", b"cmd_skipped"), Button.inline("⬅ Back", b"home")]
             ],
