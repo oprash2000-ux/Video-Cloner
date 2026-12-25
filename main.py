@@ -274,11 +274,11 @@ def build_dashboard_text():
     )
 
     lines = [
-        "🎬 **CLONER DASHBOARD**\n",
+        "**CLONER DASHBOARD**\n",
         route_str,
         "",
-        f"📊 Today: **{daily} / {s['daily_cap']}** | Uploaded: **{total_uploaded}**",
-        f"⏭ Skipped: **{skipped_count}** | 🕒 Sync: **{format_ago(last_sync_ts)}**",
+        f"📅 Today: **{daily} / {s['daily_cap']}** | ✅ Uploaded: **{total_uploaded}**",
+        f"▶️ Skipped: **{skipped_count}** | 🕒 Sync: **{format_ago(last_sync_ts)}**",
         "",
         f"⚡ {current_transfer_label}",
     ]
