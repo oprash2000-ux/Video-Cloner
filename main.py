@@ -13,6 +13,7 @@ from telethon.sessions import StringSession
 from telethon.errors import (
     FloodWaitError,
     MessageIdInvalidError,
+    MessageNotModifiedError,
     FileReferenceExpiredError,
     ChannelPrivateError,
     ChatWriteForbiddenError,
@@ -37,6 +38,7 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 TRANSFER_TIMEOUT_SEC = 600
 HEARTBEAT_INTERVAL = 15
 HEARTBEAT_STALE_SEC = 40
+DAILY_SYNC_INTERVAL_SEC = 86400  # 24 hours
 DOWNLOAD_DIR = "/tmp/tg_media"
 
 DEFAULT_SETTINGS = {
@@ -58,6 +60,7 @@ state_col = db["system_state"]
 
 # Performance Indexes
 routes_col.create_index([("status", 1), ("order", 1), ("created_at", 1)])
+routes_col.create_index([("status", 1), ("last_sync_check_ts", 1)])
 skipped_col.create_index([("route_id", 1), ("ts", -1)])
 
 INSTANCE_ID = f"{os.getpid()}_{random.randint(1000, 9999)}"
@@ -85,6 +88,7 @@ def get_system_state():
             "daily_count": 0,
             "is_paused": False,
             "panel_msg_id": None,
+            "last_sync_ts": None,
             "heartbeat_ts": 0,
             "instance_id": None,
             "settings": DEFAULT_SETTINGS.copy(),
@@ -262,6 +266,7 @@ def build_dashboard_text():
     waiting_count = routes_col.count_documents({"status": "pending"})
     daily = get_daily_count()
     s = get_settings()
+    ts = last_sync_ts or get_system_state().get("last_sync_ts")
 
     total_uploaded = sum(
         r.get("total_uploaded", 0) for r in routes_col.find({}, {"total_uploaded": 1})
@@ -278,7 +283,7 @@ def build_dashboard_text():
         route_str,
         "",
         f"📅 Today: **{daily} / {s['daily_cap']}** | ✅ Uploaded: **{total_uploaded}**",
-        f"❌ Skipped: **{skipped_count}** | 🕒 Sync: **{format_ago(last_sync_ts)}**",
+        f"❌ Skipped: **{skipped_count}** | 🕒 Sync: **{format_ago(ts)}**",
         "",
         f"⚡ {current_transfer_label}",
     ]
@@ -386,6 +391,8 @@ async def update_panel(text=None, buttons=None, force_new=False):
             await bot_client.edit_message(
                 ADMIN_ID, panel_msg_id, text, buttons=buttons, parse_mode="md"
             )
+            return
+        except MessageNotModifiedError:
             return
         except Exception:
             pass
@@ -724,6 +731,7 @@ async def handle_wizard_input(event):
                     "skipped_count": 0,
                     "order": get_next_order(),
                     "created_at": time.time(),
+                    "initial_done_alerted": False,
                 }
             )
         admin_wizard.clear()
@@ -753,7 +761,7 @@ async def wait_for_previous_instance():
             await asyncio.sleep(wait_s)
 
 
-# --- Single-Worker Finish-First Engine with Smart Album Split ---
+# --- Single-Worker Finish-First Engine with Smart Album Split & Daily Round-Robin Sync ---
 async def process_video_group(route, group_msgs):
     global last_sync_ts, current_transfer_label
     rid = route["_id"]
@@ -875,12 +883,18 @@ async def process_video_group(route, group_msgs):
     if total_sent > 0:
         inc_daily_count(total_sent)
         last_sync_ts = time.time()
+        state_col.update_one(
+            {"_id": "global"},
+            {"$set": {"last_sync_ts": last_sync_ts}},
+        )
     return total_sent
 
 
 async def cloner_worker():
-    global current_transfer_label, is_paused
-    is_paused = get_system_state().get("is_paused", False)
+    global current_transfer_label, is_paused, last_sync_ts
+    st = get_system_state()
+    is_paused = st.get("is_paused", False)
+    last_sync_ts = st.get("last_sync_ts")
 
     uploaded_in_batch = 0
     flood_hits = 0
@@ -903,9 +917,49 @@ async def cloner_worker():
                     )
                     route = routes_col.find_one({"_id": next_route["_id"]})
                 else:
-                    current_transfer_label = "Idle"
-                    await asyncio.sleep(10)
-                    continue
+                    # Daily Round-Robin Sync for completed routes (24h interval)
+                    now = time.time()
+                    cutoff = now - DAILY_SYNC_INTERVAL_SEC
+                    due_route = routes_col.find_one(
+                        {
+                            "status": "completed",
+                            "$or": [
+                                {"last_sync_check_ts": {"$exists": False}},
+                                {"last_sync_check_ts": {"$lt": cutoff}},
+                            ],
+                        },
+                        sort=[("last_sync_check_ts", 1), ("created_at", 1)],
+                    )
+                    if due_route:
+                        current_transfer_label = f"Checking {due_route['source_title'][:15]}..."
+                        routes_col.update_one(
+                            {"_id": due_route["_id"]},
+                            {"$set": {"last_sync_check_ts": now}},
+                        )
+                        try:
+                            new_msgs = await user_client.get_messages(
+                                due_route["source_id"],
+                                limit=5,
+                                min_id=due_route.get("last_message_id", 0),
+                                reverse=True,
+                            )
+                            if new_msgs:
+                                routes_col.update_one(
+                                    {"_id": due_route["_id"]},
+                                    {"$set": {"status": "active"}},
+                                )
+                                route = routes_col.find_one({"_id": due_route["_id"]})
+                            else:
+                                await asyncio.sleep(5)
+                                continue
+                        except Exception as sync_err:
+                            print(f"Daily sync check error: {sync_err}")
+                            await asyncio.sleep(10)
+                            continue
+                    else:
+                        current_transfer_label = "Idle (Daily Sync)"
+                        await asyncio.sleep(60)
+                        continue
 
             rid = route["_id"]
             src_id = route["source_id"]
@@ -928,12 +982,23 @@ async def cloner_worker():
             if not msgs:
                 live_after = routes_col.find_one({"_id": rid})
                 if live_after and live_after.get("status") == "active" and not is_paused:
-                    routes_col.update_one({"_id": rid}, {"$set": {"status": "completed"}})
-                    await send_alert(
-                        f"✅ Done: {live_after['source_title']} ➔ {live_after['target_title']} | "
-                        f"Uploaded: {live_after.get('total_uploaded', 0)} | "
-                        f"Skipped: {live_after.get('skipped_count', 0)}"
+                    already_alerted = live_after.get("initial_done_alerted", False)
+                    routes_col.update_one(
+                        {"_id": rid},
+                        {
+                            "$set": {
+                                "status": "completed",
+                                "last_sync_check_ts": time.time(),
+                                "initial_done_alerted": True,
+                            }
+                        },
                     )
+                    if not already_alerted:
+                        await send_alert(
+                            f"✅ Done: {live_after['source_title']} ➔ {live_after['target_title']} | "
+                            f"Uploaded: {live_after.get('total_uploaded', 0)} | "
+                            f"Skipped: {live_after.get('skipped_count', 0)}"
+                        )
                 await asyncio.sleep(5)
                 continue
 
