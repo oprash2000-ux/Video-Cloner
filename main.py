@@ -204,9 +204,11 @@ def run_flask():
     app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 
-# --- Clients ---
-user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-bot_client = TelegramClient("bot_session", API_ID, API_HASH)
+# --- Clients (Python 3.14 Event Loop Fix) ---
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, loop=loop)
+bot_client = TelegramClient("bot_session", API_ID, API_HASH, loop=loop)
 
 
 # --- Dashboard UI Builders ---
@@ -775,4 +777,4 @@ async def main():
 
 if __name__ == "__main__":
     threading.Thread(target=run_flask, daemon=True).start()
-    asyncio.run(main())
+    loop.run_until_complete(main())
