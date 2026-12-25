@@ -227,17 +227,16 @@ def build_skipped_text():
         matched_id = log.get("matched_msg_id")
 
         ico = "🔁" if reason == "duplicate" else "⚠️"
-        lines.append(f"**{idx}.** {ico} `{reason}`")
 
         if src_id and msg_id:
             skip_link = f"[#{msg_id}]({make_msg_link(src_id, msg_id)})"
             if reason == "duplicate" and matched_id:
                 orig_link = f"[#{matched_id}]({make_msg_link(src_id, matched_id)})"
-                lines.append(f"└ {skip_link} ↔ {orig_link}\n")
+                lines.append(f"**{idx}.** {ico} {skip_link} ↔ {orig_link} — {reason}")
             else:
-                lines.append(f"└ {skip_link}\n")
+                lines.append(f"**{idx}.** {ico} {skip_link} — {reason}")
         else:
-            lines.append(f"└ #{msg_id}\n")
+            lines.append(f"**{idx}.** {ico} #{msg_id} — {reason}")
 
     return "\n".join(lines).strip()
 
