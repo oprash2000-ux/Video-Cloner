@@ -1055,6 +1055,7 @@ async def cloner_worker():
 
     uploaded_in_batch = 0
     flood_hits = 0
+    premium_wait_hits = 0
 
     while True:
         try:
@@ -1170,6 +1171,7 @@ async def cloner_worker():
                 sent = await process_video_group(route, group)
                 uploaded_in_batch += sent
                 flood_hits = 0
+                premium_wait_hits = 0
                 current_transfer_label = "Waiting..."
 
                 s = get_settings()
@@ -1181,6 +1183,7 @@ async def cloner_worker():
                     await asyncio.sleep(s["batch_cooldown_min"] * 60)
 
             except asyncio.TimeoutError:
+                premium_wait_hits = 0
                 max_id = max(m.id for m in group)
                 add_skipped(rid, max_id, "timeout")
                 routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": max_id}})
@@ -1196,19 +1199,35 @@ async def cloner_worker():
                 await asyncio.sleep(wait_sec)
 
             except (ChannelPrivateError, ChatWriteForbiddenError) as crit_err:
+                premium_wait_hits = 0
                 routes_col.update_one({"_id": rid}, {"$set": {"status": "paused"}})
                 await send_alert(
                     f"🚨 Alert: {type(crit_err).__name__}. Route paused. Last ID: {last_id}."
                 )
 
             except (MessageIdInvalidError, FileReferenceExpiredError) as ref_err:
+                premium_wait_hits = 0
                 max_id = max(m.id for m in group)
                 add_skipped(rid, max_id, type(ref_err).__name__)
                 routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": max_id}})
 
             except Exception as err:
+                err_str = str(err)
+                m_wait = re.search(r"FLOOD_PREMIUM_WAIT_(\d+)", err_str)
+                if m_wait and premium_wait_hits < 3:
+                    premium_wait_hits += 1
+                    wait_sec = int(m_wait.group(1)) + 3
+                    current_transfer_label = f"Premium wait {wait_sec}s ({premium_wait_hits}/3)"
+                    if wait_sec >= 60:
+                        await send_alert(
+                            f"⚠️ FLOOD_PREMIUM_WAIT: sleeping {wait_sec}s. Last ID: {last_id}"
+                        )
+                    await asyncio.sleep(wait_sec)
+                    continue
+
+                premium_wait_hits = 0
                 max_id = max(m.id for m in group)
-                add_skipped(rid, max_id, str(err))
+                add_skipped(rid, max_id, err_str)
                 routes_col.update_one({"_id": rid}, {"$set": {"last_message_id": max_id}})
                 await asyncio.sleep(5)
 
