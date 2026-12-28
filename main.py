@@ -22,6 +22,8 @@ from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.types import (
     DocumentAttributeVideo,
     DocumentAttributeAnimated,
+    InputMediaUploadedDocument,
+    InputMediaUploadedPhoto,
     BotCommand,
     BotCommandScopeDefault,
 )
@@ -33,6 +35,8 @@ API_HASH = os.environ.get("API_HASH", "")
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
 MONGO_URI = os.environ.get("MONGO_URI", "")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+BACKUP_CHANNEL_ID_RAW = os.environ.get("BACKUP_CHANNEL_ID", "").strip()
+BACKUP_CHANNEL_ID = int(BACKUP_CHANNEL_ID_RAW) if BACKUP_CHANNEL_ID_RAW.lstrip("-").isdigit() else None
 
 # --- Fixed Safety Defaults ---
 TRANSFER_TIMEOUT_SEC = 600
@@ -65,12 +69,14 @@ routes_col = db["routes"]
 hashes_col = db["uploaded_hashes"]
 skipped_col = db["skipped_logs"]
 state_col = db["system_state"]
+backup_col = db["backup_logs"]
 
 # Performance Indexes
 routes_col.create_index([("status", 1), ("order", 1), ("created_at", 1)])
 routes_col.create_index([("status", 1), ("last_sync_check_ts", 1)])
 skipped_col.create_index([("route_id", 1), ("ts", -1)])
 skipped_col.create_index([("ts", -1)])
+backup_col.create_index([("route_id", 1), ("target_msg_id", 1)])
 
 # 24h TTL Index (Auto-clean skipped_logs older than 24h using UTC date field)
 skipped_col.create_index("expire_at", expireAfterSeconds=SKIPPED_TTL_SEC)
@@ -79,11 +85,12 @@ INSTANCE_ID = f"{os.getpid()}_{random.randint(1000, 9999)}"
 
 # --- Runtime State ---
 admin_wizard = {}
-# step: "source" | "target" | "set_start_id"
+# step: "source" | "target" | "set_start_id" | "restore_target"
 panel_msg_id = None
 is_paused = False
 last_sync_ts = None
 current_transfer_label = "Idle"
+is_maintenance_running = False
 
 
 # --- Helpers ---
@@ -99,6 +106,7 @@ def get_system_state():
             "daily_date": get_today_str(),
             "daily_count": 0,
             "is_paused": False,
+            "backup_enabled": False,
             "panel_msg_id": None,
             "last_sync_ts": None,
             "heartbeat_ts": 0,
@@ -106,10 +114,21 @@ def get_system_state():
             "settings": DEFAULT_SETTINGS.copy(),
         }
         state_col.insert_one(doc)
-    elif "settings" not in doc:
-        doc["settings"] = DEFAULT_SETTINGS.copy()
-        state_col.update_one({"_id": "global"}, {"$set": {"settings": doc["settings"]}})
+    else:
+        updates = {}
+        if "settings" not in doc:
+            doc["settings"] = DEFAULT_SETTINGS.copy()
+            updates["settings"] = doc["settings"]
+        if "backup_enabled" not in doc:
+            doc["backup_enabled"] = False
+            updates["backup_enabled"] = False
+        if updates:
+            state_col.update_one({"_id": "global"}, {"$set": updates})
     return doc
+
+
+def is_backup_enabled():
+    return bool(BACKUP_CHANNEL_ID and get_system_state().get("backup_enabled", False))
 
 
 def get_settings():
@@ -167,6 +186,11 @@ def format_ago(ts):
     return f"{diff // 3600}h ago"
 
 
+def make_channel_tag(title):
+    clean = re.sub(r"[^A-Za-z0-9]+", "_", (title or "Channel").strip()).strip("_")
+    return f"#{clean}" if clean else "#Channel"
+
+
 def is_real_video(message):
     if message.video:
         return True
@@ -209,6 +233,12 @@ def get_video_attributes(message):
     return [
         DocumentAttributeVideo(duration=duration, w=w, h=h, supports_streaming=True)
     ], duration
+
+
+def get_video_mime(message):
+    if message.document and message.document.mime_type and message.document.mime_type.startswith("video/"):
+        return message.document.mime_type
+    return "video/mp4"
 
 
 def make_fingerprint(route_id, file_size, duration, media_type="video"):
@@ -309,6 +339,154 @@ def split_messages_by_size(messages, max_bytes):
     return chunks
 
 
+# --- Backup Helpers ---
+async def copy_msg_to_backup(route, sent_msg):
+    if not BACKUP_CHANNEL_ID or not sent_msg or not sent_msg.media:
+        return
+    rid = route["_id"]
+    if backup_col.find_one({"route_id": rid, "target_msg_id": sent_msg.id}):
+        return
+    tag = make_channel_tag(route.get("target_title", ""))
+    try:
+        b_msg = await user_client.send_file(
+            BACKUP_CHANNEL_ID,
+            sent_msg.media,
+            caption=tag,
+        )
+        backup_col.insert_one(
+            {
+                "route_id": rid,
+                "target_msg_id": sent_msg.id,
+                "backup_msg_id": b_msg.id,
+                "order_ts": time.time(),
+            }
+        )
+    except FloodWaitError as e:
+        await asyncio.sleep(e.seconds + 5)
+    except Exception as e:
+        print(f"Backup copy error ({rid} #{sent_msg.id}): {e}")
+
+
+async def run_backup_all():
+    global is_maintenance_running, current_transfer_label
+    if not BACKUP_CHANNEL_ID:
+        await send_alert("⚠️ BACKUP_CHANNEL_ID not set in environment variables.")
+        return
+    if is_maintenance_running:
+        await send_alert("⚠️ Backup or Restore is already running.")
+        return
+
+    is_maintenance_running = True
+    try:
+        routes = list(routes_col.find().sort([("order", 1), ("created_at", 1)]))
+        total_backed = 0
+        for r in routes:
+            rid = r["_id"]
+            tgt_id = r["target_id"]
+            tag = make_channel_tag(r.get("target_title", ""))
+            last_doc = backup_col.find_one({"route_id": rid}, sort=[("target_msg_id", -1)])
+            min_id = last_doc["target_msg_id"] if last_doc else 0
+            count = 0
+
+            async for msg in user_client.iter_messages(tgt_id, min_id=min_id, reverse=True):
+                if not msg.media or not (is_real_video(msg) or is_real_photo(msg)):
+                    continue
+                if backup_col.find_one({"route_id": rid, "target_msg_id": msg.id}):
+                    continue
+                while True:
+                    try:
+                        b_msg = await user_client.send_file(
+                            BACKUP_CHANNEL_ID,
+                            msg.media,
+                            caption=tag,
+                        )
+                        backup_col.insert_one(
+                            {
+                                "route_id": rid,
+                                "target_msg_id": msg.id,
+                                "backup_msg_id": b_msg.id,
+                                "order_ts": time.time(),
+                            }
+                        )
+                        count += 1
+                        total_backed += 1
+                        current_transfer_label = f"Backing up {r['target_title'][:15]} ({count})..."
+                        await asyncio.sleep(random.uniform(1.0, 2.0))
+                        break
+                    except FloodWaitError as e:
+                        current_transfer_label = f"Backup FloodWait {e.seconds}s"
+                        await asyncio.sleep(e.seconds + 5)
+                    except Exception as err:
+                        print(f"BackupAll skip {rid} #{msg.id}: {err}")
+                        break
+
+        state_col.update_one({"_id": "global"}, {"$set": {"backup_enabled": True}})
+        current_transfer_label = "Idle (Daily Sync)"
+        await send_alert(f"✅ /backupall completed!\nTotal backed up: {total_backed}\nAuto-Backup is now ON.")
+        await update_panel()
+    finally:
+        is_maintenance_running = False
+
+
+async def run_restore_route(route_id, new_target_id, new_target_title):
+    global is_maintenance_running, current_transfer_label
+    if not BACKUP_CHANNEL_ID:
+        await send_alert("⚠️ BACKUP_CHANNEL_ID not set.")
+        return
+    if is_maintenance_running:
+        await send_alert("⚠️ Backup or Restore is already running.")
+        return
+
+    is_maintenance_running = True
+    try:
+        logs = list(backup_col.find({"route_id": route_id}).sort("target_msg_id", 1))
+        total = len(logs)
+        if total == 0:
+            await send_alert("⚠️ No backup records found for this route.")
+            return
+
+        restored = 0
+        for idx, log in enumerate(logs, 1):
+            b_id = log.get("backup_msg_id")
+            try:
+                b_msg = await user_client.get_messages(BACKUP_CHANNEL_ID, ids=b_id)
+                if not b_msg or not b_msg.media:
+                    continue
+                while True:
+                    try:
+                        await user_client.send_file(
+                            new_target_id,
+                            b_msg.media,
+                            caption="",
+                        )
+                        restored += 1
+                        current_transfer_label = f"Restoring {new_target_title[:14]} ({idx}/{total})..."
+                        await asyncio.sleep(random.uniform(1.0, 2.0))
+                        break
+                    except FloodWaitError as e:
+                        current_transfer_label = f"Restore FloodWait {e.seconds}s"
+                        await asyncio.sleep(e.seconds + 5)
+                    except Exception as err:
+                        print(f"Restore skip #{b_id}: {err}")
+                        break
+            except Exception as fetch_err:
+                print(f"Restore fetch error #{b_id}: {fetch_err}")
+
+        routes_col.update_one(
+            {"_id": route_id},
+            {"$set": {"target_id": new_target_id, "target_title": new_target_title}},
+        )
+        current_transfer_label = "Idle (Daily Sync)"
+        await send_alert(
+            f"✅ Restore completed: {new_target_title}\n"
+            f"Restored: {restored}/{total}\n"
+            "Route target updated automatically."
+        )
+        await update_panel()
+    finally:
+        is_maintenance_running = False
+
+
 # --- Flask Keep-Alive Server ---
 app = Flask(__name__)
 
@@ -351,6 +529,7 @@ def build_dashboard_text():
 
     cap = s["daily_cap"]
     today_str = f"{daily} (∞)" if cap == 0 else f"{daily} / {cap}"
+    backup_str = "ON" if is_backup_enabled() else "Waiting.."
 
     lines = [
         "**CLONER DASHBOARD**\n",
@@ -358,6 +537,7 @@ def build_dashboard_text():
         "",
         f"📅 Today: **{today_str}** | ✅ Uploaded: **{total_uploaded}**",
         f"❌ Skipped: **{skipped_count}** | 🕒 Sync: **{format_ago(ts)}**",
+        f"💾 Backup: **{backup_str}**",
         "",
         f"⚡ {current_transfer_label}",
     ]
@@ -509,6 +689,7 @@ async def register_bot_commands():
             BotCommand(command="start", description="Open Cloner Dashboard"),
             BotCommand(command="skipped", description="View skipped & duplicate links"),
             BotCommand(command="syncnames", description="Sync latest channel names"),
+            BotCommand(command="backupall", description="Backup all old target media & enable auto-backup"),
         ]
         await bot_client(
             SetBotCommandsRequest(
@@ -578,6 +759,18 @@ async def handle_syncnames_cmd(event):
             routes_col.update_one({"_id": r["_id"]}, {"$set": updates})
 
     await update_panel()
+
+
+@bot_client.on(events.NewMessage(pattern=r"^/backupall$"))
+async def handle_backupall_cmd(event):
+    if event.sender_id != ADMIN_ID:
+        return
+    try:
+        await event.delete()
+    except Exception:
+        pass
+    asyncio.create_task(run_backup_all())
+    await send_alert("🚀 /backupall started in background. Auto-Backup will turn ON once finished.")
 
 
 @bot_client.on(events.CallbackQuery)
@@ -701,6 +894,7 @@ async def handle_callbacks(event):
             await event.answer("Not found")
             return
         st = r.get("status")
+        backed_count = backup_col.count_documents({"route_id": rid})
         txt = (
             "📌 **ROUTE DETAILS**\n\n"
             f"• Source: {r['source_title']}\n"
@@ -708,6 +902,7 @@ async def handle_callbacks(event):
             f"• Status: {st}\n"
             f"• Uploaded: {r.get('total_uploaded', 0)}\n"
             f"• Skipped: {r.get('skipped_count', 0)}\n"
+            f"• Backed up: {backed_count}\n"
             f"• Last ID: {r.get('last_message_id', 0)}"
         )
         btns = []
@@ -719,6 +914,8 @@ async def handle_callbacks(event):
         row1.append(Button.inline("✏️ Set Start ID", f"rstart:{rid}".encode()))
         btns.append(row1)
 
+        btns.append([Button.inline("♻️ Restore Backup", f"rrestore:{rid}".encode())])
+
         row2 = []
         if st == "pending":
             row2.append(Button.inline("⬆ Move Up", f"rup:{rid}".encode()))
@@ -727,6 +924,21 @@ async def handle_callbacks(event):
         btns.append([Button.inline("⬅ Back", b"list_routes")])
         await event.answer()
         await update_panel(text=txt, buttons=btns)
+
+    elif data.startswith("rrestore:"):
+        rid = data.split(":", 1)[1]
+        admin_wizard.clear()
+        admin_wizard["step"] = "restore_target"
+        admin_wizard["route_id"] = rid
+        await event.answer()
+        await update_panel(
+            text=(
+                "♻️ **RESTORE BACKUP**\n\n"
+                "Send the new Target Channel ID or link to restore into.\n"
+                "Example: -1001234567890"
+            ),
+            buttons=[[Button.inline("✖ Cancel", b"cancel_wizard")]],
+        )
 
     elif data.startswith("rpause:"):
         rid = data.split(":", 1)[1]
@@ -783,7 +995,7 @@ async def handle_callbacks(event):
 async def handle_wizard_input(event):
     if event.sender_id != ADMIN_ID:
         return
-    if event.raw_text in ("/start", "/skipped", "/syncnames"):
+    if event.raw_text in ("/start", "/skipped", "/syncnames", "/backupall"):
         return
 
     # Delete any stray admin message to keep chat clean
@@ -819,6 +1031,14 @@ async def handle_wizard_input(event):
             text=f"⚠️ Cannot access channel.\n{str(e)[:80]}\n\nSend a valid Channel ID or link:",
             buttons=[[Button.inline("✖ Cancel", b"cancel_wizard")]],
         )
+        return
+
+    if step == "restore_target":
+        rid = admin_wizard["route_id"]
+        admin_wizard.clear()
+        asyncio.create_task(run_restore_route(rid, chat_id, title))
+        await send_alert(f"♻️ Restore started into **{title}** in background.")
+        await update_panel()
         return
 
     if step == "source":
@@ -972,7 +1192,7 @@ async def process_video_group(route, group_msgs):
                         tpath = None
 
                     current_transfer_label = f"Uploading #{m.id}..."
-                    await asyncio.wait_for(
+                    sent_msg = await asyncio.wait_for(
                         user_client.send_file(
                             tgt_id,
                             mpath,
@@ -985,7 +1205,7 @@ async def process_video_group(route, group_msgs):
                     )
                 else:
                     current_transfer_label = f"Uploading #{m.id}..."
-                    await asyncio.wait_for(
+                    sent_msg = await asyncio.wait_for(
                         user_client.send_file(
                             tgt_id,
                             mpath,
@@ -996,9 +1216,11 @@ async def process_video_group(route, group_msgs):
 
                 hashes_col.insert_one({"_id": fp_map[m.id], "route_id": rid, "msg_id": m.id})
                 total_sent += 1
+                if is_backup_enabled() and sent_msg:
+                    await copy_msg_to_backup(route, sent_msg)
             else:
                 current_transfer_label = f"Downloading album ({len(chunk)} items)..."
-                files_to_send = []
+                media_list = []
                 sent_fps = []
                 for m in chunk:
                     mtype = type_map[m.id]
@@ -1007,19 +1229,48 @@ async def process_video_group(route, group_msgs):
                         m.download_media(file=os.path.join(DOWNLOAD_DIR, f"{mtype}_{m.id}.{ext}")),
                         timeout=TRANSFER_TIMEOUT_SEC,
                     )
-                    if mpath:
-                        media_paths.append(mpath)
-                        files_to_send.append(mpath)
-                        sent_fps.append((m.id, fp_map[m.id]))
-                    else:
+                    if not mpath:
                         add_skipped(rid, m.id, "download_failed")
+                        continue
+                    media_paths.append(mpath)
 
-                if files_to_send:
-                    current_transfer_label = f"Uploading album ({len(files_to_send)} items)..."
-                    await asyncio.wait_for(
+                    uploaded_file = await asyncio.wait_for(
+                        user_client.upload_file(mpath),
+                        timeout=TRANSFER_TIMEOUT_SEC,
+                    )
+
+                    if mtype == "video":
+                        attrs, _ = get_video_attributes(m)
+                        uploaded_thumb = None
+                        try:
+                            tpath = await asyncio.wait_for(
+                                m.download_media(file=os.path.join(DOWNLOAD_DIR, f"thumb_{m.id}.jpg"), thumb=-1),
+                                timeout=60,
+                            )
+                            if tpath:
+                                thumb_paths.append(tpath)
+                                uploaded_thumb = await user_client.upload_file(tpath)
+                        except Exception:
+                            uploaded_thumb = None
+
+                        media_obj = InputMediaUploadedDocument(
+                            file=uploaded_file,
+                            mime_type=get_video_mime(m),
+                            attributes=attrs,
+                            thumb=uploaded_thumb,
+                        )
+                    else:
+                        media_obj = InputMediaUploadedPhoto(file=uploaded_file)
+
+                    media_list.append(media_obj)
+                    sent_fps.append((m.id, fp_map[m.id]))
+
+                if media_list:
+                    current_transfer_label = f"Uploading album ({len(media_list)} items)..."
+                    sent_msgs = await asyncio.wait_for(
                         user_client.send_file(
                             tgt_id,
-                            files_to_send,
+                            media_list,
                             caption="",
                             supports_streaming=True,
                         ),
@@ -1027,7 +1278,12 @@ async def process_video_group(route, group_msgs):
                     )
                     for mid, fp in sent_fps:
                         hashes_col.insert_one({"_id": fp, "route_id": rid, "msg_id": mid})
-                    total_sent += len(files_to_send)
+                    total_sent += len(media_list)
+
+                    if is_backup_enabled() and sent_msgs:
+                        msg_iter = sent_msgs if isinstance(sent_msgs, list) else [sent_msgs]
+                        for sm in msg_iter:
+                            await copy_msg_to_backup(route, sm)
 
         finally:
             for p in media_paths + thumb_paths:
@@ -1059,8 +1315,9 @@ async def cloner_worker():
 
     while True:
         try:
-            if is_paused:
-                current_transfer_label = "Paused"
+            if is_paused or is_maintenance_running:
+                if is_paused:
+                    current_transfer_label = "Paused"
                 await asyncio.sleep(5)
                 continue
 
