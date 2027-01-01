@@ -1,6 +1,6 @@
 import os
 import re
-import time 
+import time
 import shutil
 import asyncio
 import random
@@ -45,6 +45,12 @@ HEARTBEAT_STALE_SEC = 40
 DAILY_SYNC_INTERVAL_SEC = 86400  # 24 hours
 SKIPPED_TTL_SEC = 86400          # 24 hours auto-delete for skipped_logs
 DOWNLOAD_DIR = "/tmp/tg_media"
+
+# --- Safe Backup / Restore Rate-Limit Defaults ---
+BACKUP_DELAY_MIN = 4             # Seconds between each backup copy
+BACKUP_DELAY_MAX = 6
+BACKUP_BATCH_SIZE = 50           # Pause after every 50 items
+BACKUP_COOLDOWN_SEC = 120        # 2 min cooldown per batch
 
 PROMO_KEYWORDS = [
     "http://", "https://", "t.me/", "www.", "@",
@@ -362,7 +368,7 @@ async def copy_msg_to_backup(route, sent_msg):
             }
         )
     except FloodWaitError as e:
-        await asyncio.sleep(e.seconds + 5)
+        await asyncio.sleep(e.seconds + 10)
     except Exception as e:
         print(f"Backup copy error ({rid} #{sent_msg.id}): {e}")
 
@@ -380,13 +386,15 @@ async def run_backup_all():
     try:
         routes = list(routes_col.find().sort([("order", 1), ("created_at", 1)]))
         total_backed = 0
+        in_batch = 0
+
         for r in routes:
             rid = r["_id"]
             tgt_id = r["target_id"]
             tag = make_channel_tag(r.get("target_title", ""))
             last_doc = backup_col.find_one({"route_id": rid}, sort=[("target_msg_id", -1)])
             min_id = last_doc["target_msg_id"] if last_doc else 0
-            count = 0
+            count = backup_col.count_documents({"route_id": rid})
 
             async for msg in user_client.iter_messages(tgt_id, min_id=min_id, reverse=True):
                 if not msg.media or not (is_real_video(msg) or is_real_photo(msg)):
@@ -410,19 +418,32 @@ async def run_backup_all():
                         )
                         count += 1
                         total_backed += 1
+                        in_batch += 1
                         current_transfer_label = f"Backing up {r['target_title'][:15]} ({count})..."
-                        await asyncio.sleep(random.uniform(1.0, 2.0))
+
+                        if in_batch >= BACKUP_BATCH_SIZE:
+                            in_batch = 0
+                            current_transfer_label = f"Backup cooldown ({BACKUP_COOLDOWN_SEC // 60}m)..."
+                            await asyncio.sleep(BACKUP_COOLDOWN_SEC)
+                        else:
+                            await asyncio.sleep(random.uniform(BACKUP_DELAY_MIN, BACKUP_DELAY_MAX))
                         break
                     except FloodWaitError as e:
-                        current_transfer_label = f"Backup FloodWait {e.seconds}s"
-                        await asyncio.sleep(e.seconds + 5)
+                        wait_s = e.seconds + 10
+                        current_transfer_label = f"Backup FloodWait {wait_s}s"
+                        if wait_s >= 300:
+                            await send_alert(
+                                f"⚠️ /backupall FloodWait: sleeping {wait_s // 60}m. "
+                                f"Backed up so far: {total_backed}"
+                            )
+                        await asyncio.sleep(wait_s)
                     except Exception as err:
                         print(f"BackupAll skip {rid} #{msg.id}: {err}")
                         break
 
         state_col.update_one({"_id": "global"}, {"$set": {"backup_enabled": True}})
         current_transfer_label = "Idle (Daily Sync)"
-        await send_alert(f"✅ /backupall completed!\nTotal backed up: {total_backed}\nAuto-Backup is now ON.")
+        await send_alert(f"✅ /backupall completed!\nNew items backed up: {total_backed}\nAuto-Backup is now ON.")
         await update_panel()
     finally:
         is_maintenance_running = False
@@ -446,6 +467,7 @@ async def run_restore_route(route_id, new_target_id, new_target_title):
             return
 
         restored = 0
+        in_batch = 0
         for idx, log in enumerate(logs, 1):
             b_id = log.get("backup_msg_id")
             try:
@@ -460,12 +482,19 @@ async def run_restore_route(route_id, new_target_id, new_target_title):
                             caption="",
                         )
                         restored += 1
+                        in_batch += 1
                         current_transfer_label = f"Restoring {new_target_title[:14]} ({idx}/{total})..."
-                        await asyncio.sleep(random.uniform(1.0, 2.0))
+                        if in_batch >= BACKUP_BATCH_SIZE:
+                            in_batch = 0
+                            current_transfer_label = f"Restore cooldown ({BACKUP_COOLDOWN_SEC // 60}m)..."
+                            await asyncio.sleep(BACKUP_COOLDOWN_SEC)
+                        else:
+                            await asyncio.sleep(random.uniform(BACKUP_DELAY_MIN, BACKUP_DELAY_MAX))
                         break
                     except FloodWaitError as e:
-                        current_transfer_label = f"Restore FloodWait {e.seconds}s"
-                        await asyncio.sleep(e.seconds + 5)
+                        wait_s = e.seconds + 10
+                        current_transfer_label = f"Restore FloodWait {wait_s}s"
+                        await asyncio.sleep(wait_s)
                     except Exception as err:
                         print(f"Restore skip #{b_id}: {err}")
                         break
@@ -770,7 +799,10 @@ async def handle_backupall_cmd(event):
     except Exception:
         pass
     asyncio.create_task(run_backup_all())
-    await send_alert("🚀 /backupall started in background. Auto-Backup will turn ON once finished.")
+    await send_alert(
+        "🚀 /backupall started in safe mode (4-6s delay, 2m cooldown per 50 items).\n"
+        "Auto-Backup will turn ON once finished."
+    )
 
 
 @bot_client.on(events.CallbackQuery)
@@ -911,6 +943,8 @@ async def handle_callbacks(event):
             row1.append(Button.inline("⏸ Pause", f"rpause:{rid}".encode()))
         elif st == "paused":
             row1.append(Button.inline("▶ Resume", f"rresume:{rid}".encode()))
+        elif st == "completed":
+            row1.append(Button.inline("🔄 Sync Now", f"rsync:{rid}".encode()))
         row1.append(Button.inline("✏️ Set Start ID", f"rstart:{rid}".encode()))
         btns.append(row1)
 
@@ -924,6 +958,12 @@ async def handle_callbacks(event):
         btns.append([Button.inline("⬅ Back", b"list_routes")])
         await event.answer()
         await update_panel(text=txt, buttons=btns)
+
+    elif data.startswith("rsync:"):
+        rid = data.split(":", 1)[1]
+        routes_col.update_one({"_id": rid}, {"$set": {"last_sync_check_ts": 0}})
+        await event.answer("Queued for immediate sync check!")
+        await update_panel()
 
     elif data.startswith("rrestore:"):
         rid = data.split(":", 1)[1]
