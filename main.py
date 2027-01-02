@@ -98,6 +98,10 @@ last_sync_ts = None
 current_transfer_label = "Idle"
 is_maintenance_running = False
 
+# --- Download Queue State (Link & .s Reply) ---
+dl_queue_sem = asyncio.Semaphore(1)
+dl_waiting_count = 0
+
 
 # --- Helpers ---
 def get_today_str():
@@ -528,8 +532,9 @@ async def run_restore_route(route_id, new_target_id, new_target_title):
         is_maintenance_running = False
 
 
-# --- Restricted Media Downloader (Link & .s Reply -> Admin Bot Chat) ---
+# --- Restricted Media Downloader with Queue & Auto-Retry (Link & .s Reply -> Admin Bot Chat) ---
 async def download_and_send_to_admin(msg):
+    global dl_waiting_count
     if not msg or not msg.media:
         await send_alert("⚠️ No media found in that message.")
         return
@@ -542,69 +547,128 @@ async def download_and_send_to_admin(msg):
         await send_alert(f"⚠️ File too large ({mb:.0f} MB > {s['max_size_mb']} MB limit).")
         return
 
-    status_msg = await bot_client.send_message(ADMIN_ID, "⏳ Downloading...")
+    dl_waiting_count += 1
+    pos = dl_waiting_count
+    if dl_queue_sem.locked():
+        status_msg = await bot_client.send_message(ADMIN_ID, f"⏳ Queued (#{pos})...")
+    else:
+        status_msg = await bot_client.send_message(ADMIN_ID, "⏳ Downloading...")
 
-    is_vid = is_real_video(msg)
-    is_pho = (not is_vid) and is_real_photo(msg)
-    ext = "mp4" if is_vid else ("jpg" if is_pho else "")
+    async with dl_queue_sem:
+        is_vid = is_real_video(msg)
+        is_pho = (not is_vid) and is_real_photo(msg)
+        ext = "mp4" if is_vid else ("jpg" if is_pho else "")
+        mpath = None
+        tpath = None
+        max_retries = 3
 
-    mpath = None
-    tpath = None
-    try:
-        filename = f"dl_{msg.id}.{ext}" if ext else f"dl_{msg.id}"
-        mpath = await asyncio.wait_for(
-            msg.download_media(file=os.path.join(DOWNLOAD_DIR, filename)),
-            timeout=TRANSFER_TIMEOUT_SEC,
-        )
-        if not mpath:
-            await status_msg.edit("⚠️ Download failed.")
-            return
+        try:
+            filename = f"dl_{msg.id}.{ext}" if ext else f"dl_{msg.id}"
+            target_path = os.path.join(DOWNLOAD_DIR, filename)
 
-        await status_msg.edit("⬆️ Uploading...")
+            # Download with auto-retry for FLOOD_PREMIUM_WAIT / FloodWaitError
+            for attempt in range(1, max_retries + 1):
+                try:
+                    await status_msg.edit("⏳ Downloading...")
+                    mpath = await asyncio.wait_for(
+                        msg.download_media(file=target_path),
+                        timeout=TRANSFER_TIMEOUT_SEC,
+                    )
+                    if mpath:
+                        break
+                    if attempt == max_retries:
+                        await status_msg.edit("⚠️ Download failed after retries.")
+                        return
+                except FloodWaitError as e:
+                    wait_sec = e.seconds + 3
+                    await status_msg.edit(f"⏳ FloodWait {wait_sec}s (retry {attempt}/{max_retries})...")
+                    await asyncio.sleep(wait_sec)
+                except Exception as e:
+                    err_str = str(e)
+                    m_wait = re.search(r"FLOOD_PREMIUM_WAIT_(\d+)", err_str)
+                    if m_wait and attempt < max_retries:
+                        wait_sec = int(m_wait.group(1)) + 3
+                        await status_msg.edit(f"⏳ Waiting {wait_sec}s (retry {attempt}/{max_retries})...")
+                        await asyncio.sleep(wait_sec)
+                        continue
+                    if attempt == max_retries:
+                        raise
+                    await status_msg.edit(f"⏳ Retrying ({attempt}/{max_retries})...")
+                    await asyncio.sleep(3)
 
-        if is_vid:
-            attrs, _ = get_video_attributes(msg)
+            if not mpath:
+                await status_msg.edit("⚠️ Download failed.")
+                return
+
+            await status_msg.edit("⬆️ Uploading...")
+
+            # Upload with auto-retry
+            for attempt in range(1, max_retries + 1):
+                try:
+                    if is_vid:
+                        attrs, _ = get_video_attributes(msg)
+                        if not tpath:
+                            try:
+                                tpath = await asyncio.wait_for(
+                                    msg.download_media(
+                                        file=os.path.join(DOWNLOAD_DIR, f"dl_thumb_{msg.id}.jpg"),
+                                        thumb=-1,
+                                    ),
+                                    timeout=60,
+                                )
+                            except Exception:
+                                tpath = None
+
+                        await asyncio.wait_for(
+                            bot_client.send_file(
+                                ADMIN_ID,
+                                mpath,
+                                caption="",
+                                thumb=tpath if tpath else None,
+                                attributes=attrs,
+                                supports_streaming=True,
+                            ),
+                            timeout=TRANSFER_TIMEOUT_SEC,
+                        )
+                    else:
+                        await asyncio.wait_for(
+                            bot_client.send_file(
+                                ADMIN_ID,
+                                mpath,
+                                caption="",
+                            ),
+                            timeout=TRANSFER_TIMEOUT_SEC,
+                        )
+                    break
+                except FloodWaitError as e:
+                    wait_sec = e.seconds + 3
+                    await status_msg.edit(f"⏳ Upload FloodWait {wait_sec}s (retry {attempt}/{max_retries})...")
+                    await asyncio.sleep(wait_sec)
+                except Exception as e:
+                    err_str = str(e)
+                    m_wait = re.search(r"FLOOD_PREMIUM_WAIT_(\d+)", err_str)
+                    if m_wait and attempt < max_retries:
+                        wait_sec = int(m_wait.group(1)) + 3
+                        await status_msg.edit(f"⏳ Upload waiting {wait_sec}s (retry {attempt}/{max_retries})...")
+                        await asyncio.sleep(wait_sec)
+                        continue
+                    if attempt == max_retries:
+                        raise
+                    await asyncio.sleep(3)
+
             try:
-                tpath = await asyncio.wait_for(
-                    msg.download_media(file=os.path.join(DOWNLOAD_DIR, f"dl_thumb_{msg.id}.jpg"), thumb=-1),
-                    timeout=60,
-                )
+                await status_msg.delete()
             except Exception:
-                tpath = None
-
-            await asyncio.wait_for(
-                bot_client.send_file(
-                    ADMIN_ID,
-                    mpath,
-                    caption="",
-                    thumb=tpath if tpath else None,
-                    attributes=attrs,
-                    supports_streaming=True,
-                ),
-                timeout=TRANSFER_TIMEOUT_SEC,
-            )
-        else:
-            await asyncio.wait_for(
-                bot_client.send_file(
-                    ADMIN_ID,
-                    mpath,
-                    caption="",
-                ),
-                timeout=TRANSFER_TIMEOUT_SEC,
-            )
-
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-    except Exception as e:
-        try:
-            await status_msg.edit(f"⚠️ Download/Upload error: {str(e)[:120]}")
-        except Exception:
-            await send_alert(f"⚠️ Download/Upload error: {str(e)[:120]}")
-    finally:
-        safe_remove(mpath)
-        safe_remove(tpath)
+                pass
+        except Exception as e:
+            try:
+                await status_msg.edit(f"⚠️ Download/Upload error: {str(e)[:120]}")
+            except Exception:
+                await send_alert(f"⚠️ Download/Upload error: {str(e)[:120]}")
+        finally:
+            safe_remove(mpath)
+            safe_remove(tpath)
+            dl_waiting_count = max(0, dl_waiting_count - 1)
 
 
 # --- Flask Keep-Alive Server ---
