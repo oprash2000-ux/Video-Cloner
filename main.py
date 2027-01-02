@@ -542,6 +542,8 @@ async def download_and_send_to_admin(msg):
         await send_alert(f"⚠️ File too large ({mb:.0f} MB > {s['max_size_mb']} MB limit).")
         return
 
+    status_msg = await bot_client.send_message(ADMIN_ID, "⏳ Downloading...")
+
     is_vid = is_real_video(msg)
     is_pho = (not is_vid) and is_real_photo(msg)
     ext = "mp4" if is_vid else ("jpg" if is_pho else "")
@@ -555,8 +557,10 @@ async def download_and_send_to_admin(msg):
             timeout=TRANSFER_TIMEOUT_SEC,
         )
         if not mpath:
-            await send_alert("⚠️ Download failed.")
+            await status_msg.edit("⚠️ Download failed.")
             return
+
+        await status_msg.edit("⬆️ Uploading...")
 
         if is_vid:
             attrs, _ = get_video_attributes(msg)
@@ -588,8 +592,16 @@ async def download_and_send_to_admin(msg):
                 ),
                 timeout=TRANSFER_TIMEOUT_SEC,
             )
+
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
     except Exception as e:
-        await send_alert(f"⚠️ Download/Upload error: {str(e)[:120]}")
+        try:
+            await status_msg.edit(f"⚠️ Download/Upload error: {str(e)[:120]}")
+        except Exception:
+            await send_alert(f"⚠️ Download/Upload error: {str(e)[:120]}")
     finally:
         safe_remove(mpath)
         safe_remove(tpath)
