@@ -322,6 +322,18 @@ def parse_chat_input(text):
     return text
 
 
+def parse_post_link(text):
+    """Parse private (t.me/c/123456/789) or public (t.me/channel/789) post links."""
+    text = (text or "").strip()
+    m_priv = re.search(r"t\.me/c/(\d+)/(\d+)", text)
+    if m_priv:
+        return int(f"-100{m_priv.group(1)}"), int(m_priv.group(2))
+    m_pub = re.search(r"t\.me/([A-Za-z0-9_]+)/(\d+)", text)
+    if m_pub and m_pub.group(1).lower() != "c":
+        return m_pub.group(1), int(m_pub.group(2))
+    return None, None
+
+
 def get_next_order():
     last = routes_col.find_one(sort=[("order", -1)])
     return (last.get("order", 0) + 1) if last else 1
@@ -514,6 +526,73 @@ async def run_restore_route(route_id, new_target_id, new_target_title):
         await update_panel()
     finally:
         is_maintenance_running = False
+
+
+# --- Restricted Media Downloader (Link & .s Reply -> Admin Bot Chat) ---
+async def download_and_send_to_admin(msg):
+    if not msg or not msg.media:
+        await send_alert("⚠️ No media found in that message.")
+        return
+
+    s = get_settings()
+    max_bytes = s["max_size_mb"] * 1024 * 1024
+    fsize = msg.file.size if msg.file else 0
+    if fsize > max_bytes:
+        mb = fsize / (1024 * 1024)
+        await send_alert(f"⚠️ File too large ({mb:.0f} MB > {s['max_size_mb']} MB limit).")
+        return
+
+    is_vid = is_real_video(msg)
+    is_pho = (not is_vid) and is_real_photo(msg)
+    ext = "mp4" if is_vid else ("jpg" if is_pho else "")
+
+    mpath = None
+    tpath = None
+    try:
+        filename = f"dl_{msg.id}.{ext}" if ext else f"dl_{msg.id}"
+        mpath = await asyncio.wait_for(
+            msg.download_media(file=os.path.join(DOWNLOAD_DIR, filename)),
+            timeout=TRANSFER_TIMEOUT_SEC,
+        )
+        if not mpath:
+            await send_alert("⚠️ Download failed.")
+            return
+
+        if is_vid:
+            attrs, _ = get_video_attributes(msg)
+            try:
+                tpath = await asyncio.wait_for(
+                    msg.download_media(file=os.path.join(DOWNLOAD_DIR, f"dl_thumb_{msg.id}.jpg"), thumb=-1),
+                    timeout=60,
+                )
+            except Exception:
+                tpath = None
+
+            await asyncio.wait_for(
+                bot_client.send_file(
+                    ADMIN_ID,
+                    mpath,
+                    caption="",
+                    thumb=tpath if tpath else None,
+                    attributes=attrs,
+                    supports_streaming=True,
+                ),
+                timeout=TRANSFER_TIMEOUT_SEC,
+            )
+        else:
+            await asyncio.wait_for(
+                bot_client.send_file(
+                    ADMIN_ID,
+                    mpath,
+                    caption="",
+                ),
+                timeout=TRANSFER_TIMEOUT_SEC,
+            )
+    except Exception as e:
+        await send_alert(f"⚠️ Download/Upload error: {str(e)[:120]}")
+    finally:
+        safe_remove(mpath)
+        safe_remove(tpath)
 
 
 # --- Flask Keep-Alive Server ---
@@ -1044,11 +1123,23 @@ async def handle_wizard_input(event):
     except Exception:
         pass
 
+    text = (event.raw_text or "").strip()
+
+    # If not inside any wizard, check if it's a Telegram post link for restricted download
     if "step" not in admin_wizard:
+        chat_ref, msg_id = parse_post_link(text)
+        if chat_ref and msg_id:
+            try:
+                msg = await user_client.get_messages(chat_ref, ids=msg_id)
+                if not msg:
+                    await send_alert("⚠️ Message not found or inaccessible.")
+                    return
+                asyncio.create_task(download_and_send_to_admin(msg))
+            except Exception as e:
+                await send_alert(f"⚠️ Cannot fetch link: {str(e)[:100]}")
         return
 
     step = admin_wizard["step"]
-    text = (event.raw_text or "").strip()
 
     if step == "set_start_id":
         if not text.isdigit():
@@ -1119,6 +1210,44 @@ async def handle_wizard_input(event):
             )
         admin_wizard.clear()
         await update_panel()
+
+
+# --- Userbot Event Listeners: .s Reply Saver & Instant Source Sync ---
+@user_client.on(events.NewMessage(outgoing=True, pattern=r"^\.s$"))
+async def handle_dot_s_save(event):
+    if not event.is_reply:
+        return
+    try:
+        replied = await event.get_reply_message()
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        if replied and replied.media:
+            asyncio.create_task(download_and_send_to_admin(replied))
+    except Exception as e:
+        print(f".s save error: {e}")
+
+
+@user_client.on(events.NewMessage)
+async def on_new_source_message(event):
+    if is_paused or is_maintenance_running:
+        return
+    if not event.message or not event.message.media:
+        return
+    if not (is_real_video(event.message) or is_real_photo(event.message)):
+        return
+
+    chat_id = event.chat_id
+    if not chat_id:
+        return
+
+    route = routes_col.find_one({"source_id": chat_id, "status": "completed"})
+    if route:
+        routes_col.update_one(
+            {"_id": route["_id"]},
+            {"$set": {"status": "active", "last_sync_check_ts": 0}},
+        )
 
 
 # --- Heartbeat Loop (Deploy Overlap Guard) ---
